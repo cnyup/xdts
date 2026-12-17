@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 720 430" fill="none">
+  <defs>
+    <pattern id="grid" patternUnits="userSpaceOnUse" width="92" height="48">
+      <path d="m0 24 46-24 46 24-46 24Z" stroke="#84e6cd" stroke-opacity=".14"/>
+      <circle cx="46" cy="0" r="1.8" fill="#84e6cd" opacity=".5"/>
+    </pattern>
+    <radialGradient id="glow"><stop stop-color="#196c61"/><stop offset="1" stop-color="#196c61" stop-opacity="0"/></radialGradient>
+    <linearGradient id="face"><stop stop-color="#159f86"/><stop offset=".5" stop-color="#24685f"/><stop offset=".51" stop-color="#122e32"/><stop offset="1" stop-color="#12493f"/></linearGradient>
+    <linearGradient id="db"><stop stop-color="#149579"/><stop offset=".7" stop-color="#123d3d"/><stop offset="1" stop-color="#0e262c"/></linearGradient>
+    <g id="layer" stroke="#80debf" stroke-linejoin="round">
+      <path d="m-103 0v18l103 54 103-54V0" fill="url(#face)"/>
+      <path d="m-103 0 103-54L103 0 0 54Z" fill="#143734"/>
+      <path d="m-89 0 89-46L89 0 0 46Z" fill="#20564e" stroke-opacity=".52"/>
+      <path d="m67 27 19-10" stroke-linecap="round" stroke-width="3"/>
+    </g>
+    <g id="disk" stroke="#a0efd6">
+      <path d="M-47 0V21A47 21 0 0 0 47 21V0Z" fill="url(#db)"/>
+      <ellipse rx="47" ry="21" fill="#287766"/>
+      <path d="m-32 25 3 1m6 2 3 1" stroke-width="3" stroke-linecap="round"/>
+    </g>
+    <g id="host"><use xlink:href="#layer" transform="scale(.82)"/><use xlink:href="#disk" y="-28"/><use xlink:href="#disk" y="-54"/><use xlink:href="#disk" y="-80"/><ellipse cy="-80" rx="38" ry="15" fill="#8fe5c8"/></g>
+    <path id="routes" d="m-4 112 136 71 138-72 90 47 90-47 138 72 136-71M132 183l228 119 228-119M-4 256l136 71 138-72M724 256l-136 71-138-72m-90 47v69l-90 47m90-47 90 47" />
+  </defs>
+  <ellipse cx="360" cy="210" rx="348" ry="218" fill="url(#glow)"/>
+  <rect width="720" height="430" fill="url(#grid)"/>
+  <use xlink:href="#routes" stroke="#0a2528" stroke-width="9"/>
+  <use xlink:href="#routes" stroke="#63c6ac" stroke-width="1.7"/>
+  <use xlink:href="#host" x="132" y="171"/><use xlink:href="#host" x="588" y="171"/>
+  <use xlink:href="#layer" x="360" y="291"/><use xlink:href="#layer" x="360" y="259"/><use xlink:href="#layer" x="360" y="227"/>
+  <g transform="translate(360 222) scale(1 .55) rotate(-45)" stroke-width="9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M-40-31h11c29 0 29 62 58 62h11M26 17l14 14-14 14" stroke="#6edabd"/>
+    <path d="M-40 31h11c29 0 29-62 58-62h11M26-45l14 14-14 14" stroke="#eafff8"/>
+  </g>
+  <g stroke="#87e8ca" fill="#193e3c" stroke-width="2"><circle cx="270" cy="111" r="6"/><circle cx="450" cy="111" r="6"/><circle cx="132" cy="327" r="6"/><circle cx="588" cy="327" r="6"/><circle cx="360" cy="371" r="6"/></g>
+</svg>

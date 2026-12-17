@@ -1,0 +1,196 @@
+.lua-help {
+  container: lua / inline-size;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.65;
+}
+.lua-inline {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.lua-heading {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  width: 100%;
+  padding: 14px 18px;
+  color: var(--accent);
+  text-align: left;
+  border-radius: inherit;
+}
+.lua-heading strong {
+  color: var(--text);
+  font-size: 14px;
+}
+.lua-heading span {
+  color: var(--muted);
+  font-size: 12px;
+}
+.lua-heading svg:last-child {
+  margin-left: auto;
+}
+.lua-heading[aria-expanded='true'] svg:last-child {
+  transform: rotate(180deg);
+}
+.lua-help button:focus-visible {
+  outline-offset: -2px;
+}
+.lua-heading:hover,
+.lua-index {
+  background: var(--surface-subtle);
+}
+.lua-layout {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  border-top: 1px solid var(--line);
+}
+.lua-index {
+  border-right: 1px solid var(--line);
+  padding: 16px 12px;
+}
+.lua-index .search-box {
+  min-width: 0;
+  width: 100%;
+}
+.lua-index nav {
+  display: grid;
+  gap: 3px;
+  margin-top: 12px;
+}
+.lua-index button,
+.lua-choices button {
+  padding: 8px 12px;
+  border-radius: 6px;
+  text-align: left;
+  white-space: nowrap;
+}
+.lua-index button:hover,
+.lua-choices button:hover {
+  color: var(--accent-hover);
+  background: var(--surface-muted);
+}
+.lua-index button[aria-pressed='true'],
+.lua-choices button[aria-pressed='true'] {
+  color: var(--accent-hover);
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+.lua-content {
+  padding: 20px 24px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.lua-inline .lua-content {
+  max-height: 42dvh;
+  overflow: auto;
+}
+.lua-content h3 {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+.lua-content p {
+  margin-top: 6px;
+  max-width: 65ch;
+}
+.lua-reference + .lua-reference,
+.lua-content p + .lua-reference {
+  margin-top: 18px;
+}
+.lua-reference dl {
+  margin-top: 12px;
+}
+.lua-reference dl div {
+  display: grid;
+  grid-template-columns: minmax(140px, 30%) minmax(0, 1fr);
+  gap: 20px;
+  border-top: 1px solid var(--line-soft);
+  padding: 12px 0;
+}
+.lua-reference code {
+  color: var(--accent-hover);
+  font-size: 12px;
+}
+.lua-choices,
+.lua-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.lua-choices {
+  font-size: 12px;
+  margin-bottom: 18px;
+}
+.lua-choices button {
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+}
+.lua-choices button[aria-pressed='true'] {
+  border-color: var(--accent-line);
+}
+.lua-source {
+  background: #152d32;
+  color: #e1f5ef;
+  border-radius: 8px;
+  margin: 15px 0;
+  overflow: hidden;
+}
+.lua-source > div,
+.lua-source button,
+.lua-source span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.lua-source > div {
+  justify-content: space-between;
+  font-size: 12px;
+  color: #a7dfd1;
+  padding: 7px 14px;
+  border-bottom: 1px solid #ffffff20;
+}
+.lua-source button {
+  padding: 3px 6px;
+  border-radius: 4px;
+}
+.lua-source button:hover {
+  background: #25474e;
+  color: white;
+}
+.lua-source pre {
+  overflow: auto;
+  padding: 14px 18px;
+  font-size: 12px;
+  line-height: 1.8;
+  max-height: 330px;
+}
+@container lua (max-width: 740px) {
+  .lua-layout {
+    display: block;
+  }
+  .lua-heading span {
+    display: none;
+  }
+  .lua-content,
+  .lua-index {
+    padding: 12px;
+  }
+  .lua-index {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .lua-index nav {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .lua-index nav button {
+    font-size: 12px;
+    padding: 5px 8px;
+  }
+  .lua-reference dl div {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+}

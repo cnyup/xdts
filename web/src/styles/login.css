@@ -1,0 +1,133 @@
+.login-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(440px, 1fr);
+  min-height: 100dvh;
+  background: #fff;
+}
+.login-scene {
+  position: relative;
+  padding: clamp(30px, 4vw, 76px) 0;
+  background: linear-gradient(145deg, #10262c, #103632 60%, #112b2f);
+  color: #effbf8;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  overflow: hidden;
+}
+.login-scene .wordmark {
+  position: absolute;
+  top: 6%;
+  left: 9%;
+  color: inherit;
+  font-size: 26px;
+}
+.login-copy {
+  width: 82%;
+  margin-top: 66px;
+}
+.login-copy p {
+  font-weight: 600;
+  letter-spacing: 0.2em;
+  font-size: 11px;
+  color: #89d7c4;
+}
+.login-copy h1 {
+  font-size: clamp(27px, 2.65vw, 49px);
+  line-height: 1.4;
+  font-weight: 620;
+  margin-block: 12px 24px;
+  letter-spacing: 0.035em;
+}
+.mesh-art {
+  display: block;
+  width: 100%;
+  max-height: 47dvh;
+  object-fit: contain;
+  mask-image: linear-gradient(transparent, #111 16%, #111 83%, transparent);
+}
+.scene-caption {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  color: #b6dbd4;
+  font-size: 13px;
+  margin-top: 14px;
+}
+.scene-caption i {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: #5d9f90;
+}
+.login-area {
+  padding: 40px;
+  display: grid;
+  place-items: center;
+}
+.login-form {
+  width: min(100%, 370px);
+}
+.login-form .wordmark {
+  display: none;
+  margin-bottom: 50px;
+}
+.login-form h2 {
+  font-weight: 670;
+  color: var(--text-strong);
+  font-size: 28px;
+  letter-spacing: -0.6px;
+}
+.login-form p {
+  color: var(--muted);
+  font-size: 14px;
+  margin: 9px 0 32px;
+  line-height: 1.65;
+}
+.login-form label {
+  font-size: 13px;
+  font-weight: 550;
+}
+.login-input {
+  display: flex;
+  align-items: center;
+  position: relative;
+  margin: 8px 0 20px;
+  color: var(--subtle);
+}
+.login-input input {
+  height: 46px;
+  padding-inline: 42px;
+  border-radius: 8px;
+}
+.login-input > svg {
+  position: absolute;
+  left: 14px;
+}
+.login-input button {
+  position: absolute;
+  right: 6px;
+}
+.login-form .primary {
+  width: 100%;
+  margin-top: 10px;
+  height: 46px;
+  font-size: 15px;
+  gap: 12px;
+  border-radius: 8px;
+}
+@media (max-width: 800px) {
+  .login-layout {
+    grid-template-columns: minmax(0, 1fr);
+    background: linear-gradient(#f2fbf7, #fff 55%);
+  }
+  .login-scene {
+    display: none;
+  }
+  .login-area {
+    padding: 32px 24px;
+  }
+  .login-form .wordmark {
+    display: flex;
+  }
+}

@@ -1,0 +1,589 @@
+// HTTP resource schemas. Regenerate Go bindings with make proto.
+syntax = "proto3";
+
+package xdts.io.mysql.proto.api.v1alpha1;
+
+option go_package = "xdts.io/mysql/proto/api/v1alpha1";
+
+import "google/protobuf/descriptor.proto";
+import "google/protobuf/timestamp.proto";
+import "proto/meta/v1/generated.proto";
+import "proto/telemetry/v1alpha1/generated.proto";
+
+extend google.protobuf.FieldOptions {
+  // omit_empty preserves the HTTP field's omission policy.
+  bool omit_empty = 50001;
+  // raw_json projects a bytes field as its original JSON value at the HTTP boundary.
+  bool raw_json = 50002;
+}
+
+// Node combines registered node settings with its latest reported state.
+message Node {
+  string apiVersion = 1;
+  string kind = 2;
+  NodeSpec spec = 3;
+  NodeStatus status = 4;
+}
+
+// NodeSpec configures the node name, availability and optional addresses.
+message NodeSpec {
+  string name = 1;
+  string description = 2;
+  bool enabled = 3;
+  string advertise = 5;
+  string listen = 6;
+  reserved 7;
+}
+
+// NodeList contains a collection of Node resources.
+message NodeList {
+  string apiVersion = 1;
+  string kind = 2;
+  xdts.io.mysql.proto.meta.v1.ListMeta metadata = 3;
+  repeated Node items = 4;
+}
+
+// DataSource describes a MySQL connection owned by a registered node.
+message DataSource {
+  string apiVersion = 1;
+  string kind = 2;
+  DataSourceSpec spec = 3;
+}
+
+// DataSourceSpec configures an instance connection and its owning node.
+// Table databases and names belong to mappings.
+message DataSourceSpec {
+  string nodeID = 1;
+  string name = 2;
+  string host = 3;
+  int64 port = 4;
+  string username = 5;
+  string password = 6 [(omit_empty) = true];
+  string charset = 7;
+  bool tls = 8;
+  map<string, string> properties = 9 [(omit_empty) = true];
+  string description = 10;
+}
+
+// DataSourceList contains a collection of DataSource resources.
+message DataSourceList {
+  string apiVersion = 1;
+  string kind = 2;
+  xdts.io.mysql.proto.meta.v1.ListMeta metadata = 3;
+  repeated DataSource items = 4;
+}
+
+// TableConfig selects schema/table patterns and keys within a mapping.
+message TableConfig {
+  string schema = 1;
+  string name = 2;
+  repeated string keyColumns = 3;
+}
+
+// Channel groups pipelines under shared run state and synchronization settings.
+message Channel {
+  string apiVersion = 1;
+  string kind = 2;
+  ChannelSpec spec = 3;
+}
+
+// ChannelSpec sets channel run state, synchronization consistency and remedy policy.
+message ChannelSpec {
+  string name = 1;
+  string description = 2;
+  string state = 3;
+  string syncMode = 4;
+  string syncConsistency = 5;
+  bool enableRemedy = 6;
+  bool home = 7;
+  int64 remedyDelaySeconds = 8;
+}
+
+// ChannelList contains a collection of Channel resources.
+message ChannelList {
+  string apiVersion = 1;
+  string kind = 2;
+  xdts.io.mysql.proto.meta.v1.ListMeta metadata = 3;
+  repeated Channel items = 4;
+}
+
+// Pipeline binds source and target endpoints with processing and checkpoint state.
+message Pipeline {
+  string apiVersion = 1;
+  string kind = 2;
+  PipelineSpec spec = 3;
+  PipelineStatus status = 4;
+}
+
+// PipelineSpec binds endpoints and configures their synchronization pipeline.
+message PipelineSpec {
+  string channelID = 1;
+  string sourceID = 2 [(omit_empty) = true];
+  string targetID = 3 [(omit_empty) = true];
+  string name = 4;
+  string description = 5;
+  repeated string selectNodes = 6;
+  repeated string extractNodes = 7;
+  repeated string loadNodes = 8;
+  PipelineParametersSpec parameters = 9;
+  reserved 10;
+  reserved "mappingID";
+  repeated string mappingIDs = 11;
+}
+
+// PipelineList contains a collection of Pipeline resources.
+message PipelineList {
+  string apiVersion = 1;
+  string kind = 2;
+  xdts.io.mysql.proto.meta.v1.ListMeta metadata = 3;
+  repeated Pipeline items = 4;
+}
+
+// Mapping stores one independently managed route selected by pipelines.
+message Mapping {
+  string apiVersion = 1;
+  string kind = 2;
+  MappingSpec spec = 3;
+}
+
+// MappingSpec configures one route with table-scoped column transformations.
+message MappingSpec {
+  string name = 1;
+  reserved 2;
+  reserved "rules";
+  string description = 3;
+  TableConfig sourceTable = 4;
+  TableConfig targetTable = 5;
+  string scriptID = 6 [(omit_empty) = true];
+  string columnMode = 7;
+  repeated ColumnPair columns = 8;
+  reserved 9;
+  int64 pullWeight = 10;
+  int64 pushWeight = 11;
+  reserved 12, 13;
+}
+
+// MappingRuleSpec configures one table rule and its column transformations.
+message MappingRuleSpec {
+  string id = 1;
+  TableConfig sourceTable = 2;
+  TableConfig targetTable = 3;
+  string scriptID = 4 [(omit_empty) = true];
+  string columnMode = 5;
+  repeated ColumnPair columns = 6;
+  reserved 7;
+  reserved 8;
+  reserved "filter";
+  int64 pullWeight = 9;
+  int64 pushWeight = 10;
+  string description = 11;
+  reserved 12, 13;
+}
+
+// MappingList contains a collection of Mapping resources.
+message MappingList {
+  string apiVersion = 1;
+  string kind = 2;
+  xdts.io.mysql.proto.meta.v1.ListMeta metadata = 3;
+  repeated Mapping items = 4;
+}
+
+// AlarmRule configures a pipeline monitor and its notification receivers.
+message AlarmRule {
+  string apiVersion = 1;
+  string kind = 2;
+  AlarmRuleSpec spec = 3;
+}
+
+// AlarmRuleSpec selects a monitor, threshold, notification interval and receivers.
+message AlarmRuleSpec {
+  string pipelineID = 1;
+  string name = 2;
+  string monitorName = 3;
+  string receiver = 4;
+  string description = 5;
+  double threshold = 6;
+  int64 intervalSeconds = 7;
+  bool enabled = 8;
+  bool autoRecovery = 9;
+  string match = 10;
+  string periods = 11;
+  int64 recoveryThreshold = 12;
+  int64 recoveryLimit = 13;
+}
+
+// AlarmRuleList contains a collection of AlarmRule resources.
+message AlarmRuleList {
+  string apiVersion = 1;
+  string kind = 2;
+  xdts.io.mysql.proto.meta.v1.ListMeta metadata = 3;
+  repeated AlarmRule items = 4;
+}
+
+// ConsistencyCheck configures the periodic comparison of what a pipeline wrote to its target with its source.
+// What a check found is read from consistency-states and consistency-results.
+message ConsistencyCheck {
+  string apiVersion = 1;
+  string kind = 2;
+  ConsistencyCheckSpec spec = 3;
+}
+
+// ConsistencyCheckSpec selects a pipeline, how often it is compared, and which target tables.
+message ConsistencyCheckSpec {
+  string pipelineID = 1;
+  string name = 2;
+  string description = 3;
+  bool enabled = 4;
+  int64 intervalSeconds = 5;
+  int64 recheckSeconds = 6;
+  int64 maxRows = 7;
+  repeated string include = 8;
+  repeated string exclude = 9;
+  string consistencyMode = 10;
+  bool autoRepair = 11;
+  bool repairDelete = 12;
+  int64 repairLimit = 13;
+}
+
+// ConsistencyCheckList contains a collection of ConsistencyCheck resources.
+message ConsistencyCheckList {
+  string apiVersion = 1;
+  string kind = 2;
+  xdts.io.mysql.proto.meta.v1.ListMeta metadata = 3;
+  repeated ConsistencyCheck items = 4;
+}
+
+message AccessRole {
+  string apiVersion = 1;
+  string kind = 2;
+  AccessRoleSpec spec = 3;
+}
+
+message AccessRoleSpec {
+  string name = 1;
+  string description = 2;
+  map<string, string> permissions = 3;
+}
+
+message AccessRoleList {
+  string apiVersion = 1;
+  string kind = 2;
+  xdts.io.mysql.proto.meta.v1.ListMeta metadata = 3;
+  repeated AccessRole items = 4;
+}
+
+// User defines a manager account and its access role.
+message User {
+  string apiVersion = 1;
+  string kind = 2;
+  UserSpec spec = 3;
+}
+
+// UserSpec configures account credentials, profile, role and enabled state.
+message UserSpec {
+  string username = 1;
+  string password = 2 [(omit_empty) = true];
+  string role = 3;
+  string realName = 4;
+  string department = 5;
+  bool enabled = 6;
+}
+
+// UserList contains a collection of User resources.
+message UserList {
+  string apiVersion = 1;
+  string kind = 2;
+  xdts.io.mysql.proto.meta.v1.ListMeta metadata = 3;
+  repeated User items = 4;
+}
+
+// Command requests a node operation and records its observed outcome.
+message Command {
+  string apiVersion = 1;
+  string kind = 2;
+  CommandSpec spec = 3;
+  CommandStatus status = 4;
+  // id is the Manager-assigned identity used to retrieve this command.
+  string id = 5 [(omit_empty) = true];
+}
+
+// CommandSpec selects an operation and its node, source, pipeline and arguments.
+message CommandSpec {
+  string schema = 1 [(omit_empty) = true];
+  string table = 2 [(omit_empty) = true];
+  string nodeID = 3;
+  string pipelineID = 4;
+  string sourceID = 5;
+  string action = 6;
+  Position position = 7;
+  repeated string keyColumns = 8 [(omit_empty) = true];
+  repeated KeyTuple keys = 9 [(omit_empty) = true];
+}
+
+// KeyTuple holds the values of one key, in the order of the key columns of the command.
+message KeyTuple {
+  repeated string values = 1;
+}
+
+// CommandList contains a collection of Command resources.
+message CommandList {
+  string apiVersion = 1;
+  string kind = 2;
+  xdts.io.mysql.proto.meta.v1.ListMeta metadata = 3;
+  repeated Command items = 4;
+}
+
+// NodeStatus is the observed state reported by a node.
+message NodeStatus {
+  SystemInfo system = 1 [(omit_empty) = true];
+  string phase = 2;
+  google.protobuf.Timestamp lastSeen = 3;
+  uint64 configRevision = 4;
+}
+
+// PipelineStatus contains server-owned checkpoint state.
+message PipelineStatus {
+  bool checkpointInitialized = 1;
+  uint64 positionEpoch = 2;
+}
+
+// CommandStatus contains the outcome reported for an operation.
+message CommandStatus {
+  string phase = 1;
+  string message = 2;
+  google.protobuf.Timestamp at = 3;
+  google.protobuf.Timestamp completedAt = 4;
+  MetadataResult metadata = 5 [(omit_empty) = true];
+  FullSyncProgress fullSync = 6 [(omit_empty) = true];
+}
+
+// PipelineParametersSpec configures processing without server-owned position epochs.
+message PipelineParametersSpec {
+  bool skipSelectException = 1;
+  bool skipLoadException = 2;
+  bool skipDDLException = 3;
+  bool skipNoRow = 4;
+  bool useTableTransform = 5;
+  int64 loadBatchSize = 7;
+  bool dryRun = 8;
+  bool home = 9;
+  string selectorMode = 10;
+  int64 batchSize = 11;
+  int64 parallelism = 12;
+  int64 pollIntervalMS = 13;
+  int64 retryLimit = 14;
+  bool syncDDL = 15;
+  string conflictPolicy = 16;
+  uint32 serverID = 17;
+  Position startPosition = 18;
+}
+
+// ColumnPair maps a source column name or pattern to a target column name.
+message ColumnPair {
+  string source = 1;
+  string target = 2;
+  string matchMode = 3 [(omit_empty) = true];
+  string sourceTable = 4;
+  string targetTable = 5;
+}
+
+// Position identifies a source binlog checkpoint by file and offset or GTID.
+message Position {
+  string file = 1;
+  uint32 offset = 2;
+  string gtid = 3 [(omit_empty) = true];
+}
+
+// SystemInfo reports host characteristics and node runtime resource usage.
+message SystemInfo {
+  string os = 1;
+  string architecture = 2;
+  int64 cpus = 3;
+  int64 goroutines = 4;
+  uint64 heapAlloc = 5;
+  uint64 heapSys = 6;
+  int64 uptimeSeconds = 7;
+  int64 workers = 8;
+  string version = 9;
+  // capabilities lists what the node declares that it can do beyond what every node could.
+  repeated string capabilities = 10 [(omit_empty) = true];
+}
+
+// MetadataResult contains schema, table or column metadata returned by a node.
+message MetadataResult {
+  repeated string schemas = 1 [(omit_empty) = true];
+  repeated TableMetadata tables = 2 [(omit_empty) = true];
+  repeated ColumnMetadata columns = 3 [(omit_empty) = true];
+}
+
+// FullSyncProgress reports stage and counters for one full synchronization attempt.
+message FullSyncProgress {
+  uint64 attempt = 1;
+  string stage = 2;
+  uint64 tables = 3;
+  uint64 scannedRows = 4;
+  uint64 loadedRows = 5;
+  uint64 totalBatches = 6;
+  uint64 completedBatches = 7;
+  uint64 estimatedRows = 8;
+}
+
+// TableMetadata identifies a table by schema and name.
+message TableMetadata {
+  string schema = 1;
+  string name = 2;
+}
+
+// ColumnMetadata describes a column's kind, nullability and primary key membership.
+message ColumnMetadata {
+  string name = 1;
+  string dataKind = 2;
+  bool nullable = 3;
+  bool primaryKey = 4;
+}
+
+// NotificationReceiver defines an independently managed alarm destination.
+message NotificationReceiver {
+  string apiVersion = 1;
+  string kind = 2;
+  NotificationReceiverSpec spec = 3;
+  NotificationReceiverStatus status = 4;
+}
+
+// NotificationReceiverSpec contains routing and write-only credentials.
+message NotificationReceiverSpec {
+  string name = 1;
+  string kind = 2;
+  string url = 3 [(omit_empty) = true];
+  string secret = 4 [(omit_empty) = true];
+  bool default = 5;
+  string description = 6;
+}
+
+// NotificationReceiverStatus exposes credential presence without their values.
+message NotificationReceiverStatus {
+  bool configured = 1;
+  bool signed = 2;
+}
+
+// NotificationReceiverList contains notification destination resources.
+message NotificationReceiverList {
+  string apiVersion = 1;
+  string kind = 2;
+  xdts.io.mysql.proto.meta.v1.ListMeta metadata = 3;
+  repeated NotificationReceiver items = 4;
+}
+
+// Script defines a reusable Lua processor.
+message Script {
+  string apiVersion = 1;
+  string kind = 2;
+  ScriptSpec spec = 3;
+}
+
+// ScriptSpec contains Lua source and its bounded execution timeout.
+message ScriptSpec {
+  string name = 1;
+  string description = 2;
+  string script = 3;
+  int64 timeoutMS = 4;
+}
+
+// ScriptList contains reusable Lua processor resources.
+message ScriptList {
+  string apiVersion = 1;
+  string kind = 2;
+  xdts.io.mysql.proto.meta.v1.ListMeta metadata = 3;
+  repeated Script items = 4;
+}
+
+// LoginRequest supplies credentials for a new manager session.
+message LoginRequest {
+  string username = 1;
+  string password = 2;
+}
+
+// AlarmStateRequest updates explicit rules or all rules belonging to one pipeline.
+message AlarmStateRequest {
+  repeated string rule_ids = 1;
+  string pipeline_id = 2;
+  optional bool enabled = 3;
+}
+
+// ChannelStateRequest changes a channel's run state.
+message ChannelStateRequest {
+  string status = 1;
+}
+
+// OperationResult acknowledges a completed management operation.
+message OperationResult {
+  bool ok = 1;
+}
+
+// ErrorResponse contains a sanitized flat HTTP error.
+message ErrorResponse {
+  string error = 1;
+}
+
+// MetricTotalsResponse reports cumulative streams and their tracking origin.
+message MetricTotalsResponse {
+  repeated xdts.io.mysql.proto.telemetry.v1alpha1.Metric metrics = 1;
+  google.protobuf.Timestamp since = 2;
+}
+
+// NotificationDestination contains a robot or webhook's delivery credentials.
+message NotificationDestination {
+  string name = 1;
+  string kind = 2;
+  string url = 3;
+  string secret = 4 [(omit_empty) = true];
+}
+
+// NotificationDestinationStatus reports credential presence without exposing values.
+message NotificationDestinationStatus {
+  string name = 1;
+  bool configured = 2;
+  bool signed = 3;
+}
+
+// NotificationConfigurationSpec configures destinations, routing and bounded retries.
+message NotificationConfigurationSpec {
+  repeated NotificationDestination receivers = 1;
+  repeated string defaultReceivers = 2;
+  int64 retryLimit = 3;
+}
+
+// NotificationConfigurationStatus reports the destination credentials in use.
+message NotificationConfigurationStatus {
+  repeated NotificationDestinationStatus receivers = 1;
+}
+
+// NotificationConfiguration is the versioned notification settings document.
+message NotificationConfiguration {
+  string apiVersion = 1;
+  string kind = 2;
+  NotificationConfigurationSpec spec = 3;
+  NotificationConfigurationStatus status = 4 [(omit_empty) = true];
+}
+
+// AlarmNotificationSpec contains an independently owned delivery event.
+message AlarmNotificationSpec {
+  string id = 1;
+  string alarmID = 2;
+  string ruleID = 3;
+  string ruleName = 4;
+  string pipelineID = 5;
+  string pipelineName = 6;
+  string clusterName = 7;
+  string message = 8;
+  double value = 9;
+  bool recovered = 10;
+  google.protobuf.Timestamp at = 11;
+}
+
+// AlarmNotification is the first-party webhook resource sent to a receiver.
+message AlarmNotification {
+  string apiVersion = 1;
+  string kind = 2;
+  AlarmNotificationSpec spec = 3;
+}

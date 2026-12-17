@@ -1,0 +1,14 @@
+# 仅展示配置结构。实际部署请为每个节点或中继单独下载部署包。
+apiVersion: core.mysql.xdts.io/v1alpha1
+kind: NodeConfiguration
+spec:
+  p2p:
+    listen: :2088
+    # 跨主机部署时改为节点可达的地址，首次启动会自动生成证书。
+    advertise: tls://127.0.0.1:2088
+    managers: tls://127.0.0.1:2088
+  node:
+    id: node-1
+    name: node-1
+    # 首次注册使用部署包中的一次性令牌，后续启动复用本地身份。
+    enrollmentToken: v1.<nonce>.<expires>.<mac>

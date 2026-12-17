@@ -1,0 +1,80 @@
+// Session control protocol. Regenerate with make proto.
+syntax = "proto3";
+package xdts.io.mysql.proto.transport.v1alpha1;
+option go_package = "xdts.io/mysql/proto/transport/v1alpha1";
+
+// PeerSession carries one control stream and two TLS-bound bulk streams.
+service PeerSession {
+  rpc Exchange(stream SessionFrame) returns (stream SessionFrame);
+  rpc ExchangeLane(stream SessionLaneFrame) returns (stream SessionLaneFrame);
+}
+
+// SessionHello declares identity; the receiver must verify it against TLS and
+// its current authorization directory. Neither field is a bearer credential.
+message SessionHello {
+  uint32 version = 1;
+  string peer_id = 2;
+  bool manager = 3;
+  string incarnation = 4;
+  string nonce = 5;
+}
+
+// SessionFrame is bounded to 4096 encoded bytes by the control core.
+message SessionFrame {
+  enum Kind {
+    UNSPECIFIED = 0;
+    HELLO = 1;
+    SELECT = 2;
+    READY = 3;
+    COMMIT = 4;
+    PING = 5;
+    PONG = 6;
+  }
+  Kind kind = 1;
+  SessionHello hello = 2;
+  string connection_session_id = 3;
+  uint64 request_id = 4;
+  bytes challenge = 5;
+}
+
+// SessionLaneFrame binds to an ACTIVE control session on the same TLS transport.
+// BIND grants a fixed receive window; CREDIT is cumulative consumed byte cost,
+// not a durable receipt or business acknowledgement. DATA is ordered per lane.
+message SessionLaneFrame {
+  enum Kind {
+    UNSPECIFIED = 0;
+    BIND = 1;
+    DATA = 2;
+    CREDIT = 3;
+  }
+  enum Lane {
+    UNKNOWN = 0;
+    DATA_LANE = 1;
+    TELEMETRY_LANE = 2;
+  }
+  Kind kind = 1;
+  Lane lane = 2;
+  string connection_session_id = 3;
+  string peer_id = 4;
+  uint64 sequence = 5;
+  uint64 credit = 6;
+  bytes payload = 7;
+}
+
+// SessionRecord is a business exchange inside a lane DATA payload. Request IDs
+// are local to one direction and connection generation; they are not durable IDs.
+// READY authorizes the body; RESULT alone carries the durable business receipt.
+message SessionRecord {
+  enum Kind {
+    UNKNOWN = 0;
+    DELIVERY = 1;
+    REPORT = 2;
+    CHUNK = 3;
+    END = 4;
+    READY = 5;
+    RESULT = 6;
+  }
+  Kind kind = 1;
+  uint64 request_id = 2;
+  bytes body = 3;
+}

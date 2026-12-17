@@ -1,0 +1,64 @@
+// Protobuf schemas for the data API group. Regenerate Go bindings with make proto.
+syntax = "proto3";
+
+package xdts.io.mysql.proto.data.v1alpha1;
+
+option go_package = "xdts.io/mysql/proto/data/v1alpha1";
+
+import "proto/core/v1alpha1/generated.proto";
+import "proto/value/v1alpha1/generated.proto";
+import "google/protobuf/timestamp.proto";
+
+message RowEvent {
+  string pair_id = 1;
+  string kind = 2;
+  string schema = 3;
+  string table = 4;
+  repeated string columns = 5;
+  map<string, string> column_kinds = 6;
+  repeated string keys = 7;
+  map<string, .xdts.io.mysql.proto.value.v1alpha1.SQLValue> before = 8;
+  map<string, .xdts.io.mysql.proto.value.v1alpha1.SQLValue> after = 9;
+  string sql = 10;
+  google.protobuf.Timestamp at = 11;
+  bool remedy = 12;
+  string consistency = 13;
+  repeated string updated_columns = 14;
+  string transaction_id = 15;
+  // Transaction metadata travels with every row so filtering a row cannot lose its origin.
+  string source_gtid = 16;
+  repeated string visited_sources = 17;
+  string origin_transaction_id = 18;
+  google.protobuf.Timestamp committed_at = 19;
+}
+
+message DataBatch {
+  string id = 1;
+  string pipeline_id = 2;
+  uint64 revision = 3;
+  string origin = 4;
+  repeated RowEvent events = 5;
+  repeated FileEvent files = 6;
+  .xdts.io.mysql.proto.core.v1alpha1.Position position = 7;
+  google.protobuf.Timestamp at = 8;
+  string stage = 9;
+  uint64 epoch = 10;
+  uint64 generation = 11;
+  string leadership = 12;
+  int64 skipped = 13;
+  bool windowed = 14;
+  string full_sync_id = 15;
+  google.protobuf.Timestamp enqueued_at = 16;
+}
+
+message FileEvent {
+  string pair_id = 1;
+  string path = 2;
+  string kind = 3;
+  bytes data = 4;
+  string checksum = 5;
+  int64 size = 6;
+  int64 chunk_index = 7;
+  int64 chunk_count = 8;
+  string transaction_id = 9;
+}

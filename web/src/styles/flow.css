@@ -1,0 +1,68 @@
+.flow-packet > * {
+  animation: transmit linear infinite;
+  animation-duration: inherit;
+  animation-delay: inherit;
+}
+.flow-packet > circle {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation-name: receive;
+}
+@keyframes transmit {
+  from {
+    stroke-dashoffset: 7;
+  }
+  to {
+    stroke-dashoffset: -93;
+  }
+}
+@keyframes receive {
+  0%,
+  77%,
+  100% {
+    opacity: 0;
+    transform: scale(0.5);
+  }
+  90% {
+    opacity: 0.85;
+    transform: scale(1);
+  }
+  100% {
+    transform: scale(1.75);
+  }
+}
+.flow-paused .flow-packet > * {
+  animation-play-state: paused;
+}
+.flow-toggle {
+  display: inline-grid;
+  place-items: center;
+  border: 1px solid var(--input-border);
+  color: var(--muted);
+  background: white;
+  border-radius: 50%;
+  width: 30px;
+  height: 30px;
+  flex: none;
+}
+.flow-toggle:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.login-scene .flow-toggle {
+  border-color: #a7e8d047;
+  color: #c9faed;
+  background: #12443c;
+}
+.login-scene .flow-toggle:hover {
+  background: #24685f;
+}
+@media (prefers-reduced-motion: reduce) {
+  .flow-packet,
+  .flow-toggle {
+    display: none;
+  }
+  .flow-packet > * {
+    animation: none;
+  }
+}

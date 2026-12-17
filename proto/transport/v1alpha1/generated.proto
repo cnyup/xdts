@@ -1,0 +1,316 @@
+// Protobuf schemas for the peer transport API group: the gRPC service and the messages that
+// Managers and Nodes exchange over mutually authenticated TLS. Regenerate Go bindings with
+// make proto.
+syntax = "proto3";
+
+package xdts.io.mysql.proto.transport.v1alpha1;
+
+option go_package = "xdts.io/mysql/proto/transport/v1alpha1";
+
+// Peer is served by every Manager and every Node on its P2P listener. Who may call what is
+// decided by the server from the client certificate of the connection and from the signatures
+// and tickets that the messages carry; the service itself is the same for both roles.
+service Peer {
+  // Coordinate executes one coordination request of a Node on a Manager. The Node sends a
+  // header, which signs the digest of the payload with the token of the Node, and then the
+  // payload. The Manager authorizes the header before it reads the payload, and checks the
+  // payload against the digest that was signed.
+  rpc Coordinate(stream SignedFrame) returns (CoordinateReply);
+  // PeerCoordinate executes one coordination request on the Node that is the authority of what
+  // the request is about. The caller sends a header naming itself, then the network view of the
+  // called Node when it is a Manager that has one to give, then the request; each is read only
+  // after what precedes it was accepted.
+  rpc PeerCoordinate(stream PeerFrame) returns (CoordinateReply);
+  // Deliver hands one message to the Node that owns its queue. The first frame is the signed
+  // delivery ticket; the frames after it are the body, in chunks. The Node answers once the body
+  // is on its disk, or as soon as it refuses the ticket.
+  rpc Deliver(stream DeliverFrame) returns (DeliverReply);
+  // Report carries the durable report stream of a Node to a Manager. Each batch is a signed
+  // header followed by its payload, and each acknowledgement confirms the prefix of the stream
+  // through one batch, in the order the batches were sent.
+  rpc Report(stream SignedFrame) returns (stream ReportAck);
+  // Controls pushes the control journal of one pipeline from its authority to a reader. The
+  // reader opens the stream with its cursor and acknowledges the records it applied; the
+  // authority sends a page whenever the journal has records the reader has not seen.
+  rpc Controls(stream ControlsFrame) returns (stream ControlsPage);
+  // Renew gives a Node whose certificate is running out a new one for the key it already holds.
+  // The Node sends a signed header over a certificate request, then the request, as for
+  // Coordinate: the Manager authorizes the header before it reads the payload. It signs only for
+  // the key that the current certificate of the Node was issued to, and says what the Node is
+  // allowed now, not what the request says.
+  rpc Renew(stream SignedFrame) returns (RenewReply);
+}
+
+// Authentication binds a short-lived signature, made with the token of a Node, to the digest
+// of one payload. It deliberately carries no credential; the server adds the fingerprint of
+// the client certificate itself.
+message Authentication {
+  string id = 1;
+  int64 at = 2;
+  string nonce = 3;
+  string digest = 4;
+  string signature = 5;
+}
+
+// SignedHeader signs one payload that follows it. The digest of the authentication is the
+// SHA-256 of the payload bytes exactly as they are carried, and payload_size is their length,
+// which the receiver checks against what it accepts and grants the time to arrive.
+message SignedHeader {
+  Authentication authentication = 1;
+  uint64 payload_size = 2;
+}
+
+// SignedFrame is one frame of a signed exchange: the header first, then the payload.
+message SignedFrame {
+  oneof frame {
+    SignedHeader header = 1;
+    bytes payload = 2;
+  }
+}
+
+// LeaseToken names one generation of a logical lease.
+message LeaseToken {
+  string name = 1;
+  string id = 2;
+  uint64 generation = 3;
+}
+
+// QueueSpec names a Node control inbox or a pipeline checkpoint journal.
+message QueueSpec {
+  string name = 1;
+  repeated string keys = 2;
+  bool checkpoint = 3;
+}
+
+// QueueHealth reports the registration and backlog of one logical queue.
+message QueueHealth {
+  string name = 1;
+  bool exists = 2;
+  int64 messages = 3;
+  int64 consumers = 4;
+  string error = 5;
+}
+
+// CoordinateRequest is one coordination action with the fields it uses; the action says which.
+message CoordinateRequest {
+  string action = 1;
+  string session = 2;
+  string endpoint = 3;
+  string secret = 4;
+  string queue = 5;
+  repeated string keys = 6;
+  string route = 7;
+  string digest = 8;
+  int64 size = 9;
+  LeaseToken lease = 10;
+  string name = 11;
+  bytes body = 12;
+  bytes marker = 13;
+  uint64 through = 14;
+  map<string, uint64> cursors = 15;
+  string credential = 16;
+  repeated QueueSpec specs = 17;
+  uint64 after = 18;
+  int64 page_bytes = 19;
+  bool relay_only = 20;
+  uint32 relay_active = 21;
+  uint32 relay_capacity = 22;
+  // Diagnostics only. The reporting peer is authenticated by the registration.
+  repeated LinkObservation links = 23;
+}
+
+message LinkObservation {
+  string peer_id = 1;
+  string via = 2;
+  uint32 streams = 3;
+  uint32 rtt_us = 4;
+}
+
+// Principal is the authorization snapshot of one peer, as the Manager grants it.
+message Principal {
+  string endpoint = 1;
+  string id = 2;
+  bool manager = 3;
+  uint64 revision = 4;
+  map<string, string> authorities = 5;
+  repeated Principal directory = 6;
+  repeated string pipelines = 7;
+  repeated string select_pipelines = 8;
+  repeated string lease_pipelines = 9;
+  repeated string load_pipelines = 10;
+  repeated string peer_routes = 11;
+}
+
+// NetworkPeer is one peer of a network view: its grants, its address and the fingerprint of
+// the public key of its certificate.
+message NetworkPeer {
+  Principal principal = 1;
+  string endpoint = 2;
+  string certificate = 3;
+}
+
+// MeshMember carries no pipeline, lease, or delivery permissions.
+message MeshMember {
+  string id = 1;
+  string address = 2;
+  string fingerprint = 3;
+  bool anchor = 4;
+  bool relay = 5;
+  string device_id = 6;
+  bool relay_only = 7;
+  uint32 relay_active = 8;
+  uint32 relay_capacity = 9;
+  string observed_address = 10;
+}
+
+// The business directory and the transport membership have independent scopes.
+message NetworkView {
+  uint64 version = 1;
+  Principal self = 2;
+  repeated NetworkPeer peers = 3;
+  repeated MeshMember members = 4;
+}
+
+// SignedTicket is a delivery ticket with the address and the certificate of its receiver.
+message SignedTicket {
+  string endpoint = 1;
+  string certificate = 2;
+  string ticket = 3;
+}
+
+// ControlRecord is one record of a control journal at its sequence.
+message ControlRecord {
+  uint64 sequence = 1;
+  string pipeline = 2;
+  bytes body = 3;
+}
+
+// CoordinateReply answers a coordination request. A nonempty error is the code of a failure
+// of the request itself; a failure to reach the peer is a transport status instead.
+message CoordinateReply {
+  string error = 1;
+  NetworkView network = 2;
+  repeated SignedTicket tickets = 3;
+  LeaseToken lease = 4;
+  bool owner = 5;
+  repeated ControlRecord records = 6;
+  uint64 through = 7;
+  bool pending = 8;
+  repeated QueueHealth health = 9;
+  bool more = 10;
+}
+
+// PeerIdentity is the session of the peer that makes a request to another peer.
+message PeerIdentity {
+  string id = 1;
+  string session = 2;
+  string endpoint = 3;
+  string secret = 4;
+}
+
+// PeerHeader names the peer that calls another, and the size of what follows: the network view
+// of the called Node, which only a Manager sends, and the request.
+message PeerHeader {
+  PeerIdentity peer = 1;
+  uint64 network_size = 2;
+  uint64 request_size = 3;
+}
+
+// PeerFrame is one frame of a call between peers: the header, then the network view when the
+// header says there is one, then the request. The network view is installed by the called Node
+// before the request is read.
+message PeerFrame {
+  oneof frame {
+    PeerHeader header = 1;
+    NetworkView network = 2;
+    CoordinateRequest request = 3;
+  }
+}
+
+// DeliverFrame is one frame of a delivery: the ticket first, then the body in chunks.
+message DeliverFrame {
+  oneof frame {
+    string credential = 1;
+    bytes chunk = 2;
+  }
+}
+
+// DeliverReply answers a delivery. A nonempty error is the code of its refusal.
+message DeliverReply {
+  string error = 1;
+}
+
+// ReportAck confirms the prefix of a report stream through one sequence. A nonempty error is
+// the code of the failure of the batch that was not confirmed.
+message ReportAck {
+  string stream = 1;
+  uint64 sequence = 2;
+  string error = 3;
+}
+
+// ControlsOpen starts the push of the control journal of one pipeline from the cursor of the
+// reader. known says whether the reader has a cursor at all; a reader without one is given the
+// baseline first.
+message ControlsOpen {
+  PeerIdentity peer = 1;
+  string pipeline = 2;
+  uint64 cursor = 3;
+  bool known = 4;
+}
+
+// ControlsAck says that the reader applied the journal through cursor.
+message ControlsAck {
+  uint64 cursor = 1;
+}
+
+// ControlsFrame is what a reader sends on a controls stream: the opening first, then
+// acknowledgements.
+message ControlsFrame {
+  oneof frame {
+    ControlsOpen open = 1;
+    ControlsAck ack = 2;
+  }
+}
+
+// ControlsPage is one page of records that the authority pushes. A nonempty error ends the
+// stream with the code of its failure.
+message ControlsPage {
+  repeated ControlRecord records = 1;
+  string error = 2;
+}
+
+// EnrollRequest is the one request of an enrollment. A Node that has no certificate yet shows
+// the one-time token that its Manager minted for it, and asks for a certificate for a key that
+// it generated and keeps. It is not a call of the Peer service: it is sent on a TLS connection
+// that carries no client certificate, as a single frame with a length prefix, and the Peer
+// service is never reachable from such a connection.
+message EnrollRequest {
+  string node_id = 1;
+  string token = 2;
+  // csr is a DER certificate request for an ECDSA P-256 key. Only its public key is used.
+  bytes csr = 3;
+}
+
+// CredentialGrant is what a Manager gives a Node that enrolls or renews: the certificate it
+// signed, the CA bundle to trust, and for an enrollment the key that signs the messages of the
+// Node. None of it is a private key of the Node, which the Manager never sees.
+message CredentialGrant {
+  string certificate = 1;
+  string ca = 2;
+  string secret = 3;
+  // not_after is when the certificate ends, in seconds since the Unix epoch.
+  int64 not_after = 4;
+}
+
+// EnrollReply answers an enrollment. A nonempty error is the code of its refusal; every refusal
+// of an unauthenticated caller carries the same code, whatever the reason.
+message EnrollReply {
+  string error = 1;
+  CredentialGrant grant = 2;
+}
+
+// RenewReply answers a renewal. A nonempty error is the code of its refusal.
+message RenewReply {
+  string error = 1;
+  CredentialGrant grant = 2;
+}

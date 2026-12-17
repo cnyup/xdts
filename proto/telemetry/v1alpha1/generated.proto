@@ -1,0 +1,299 @@
+// Protobuf schemas for the telemetry API group. Regenerate Go bindings with make proto.
+syntax = "proto3";
+
+package xdts.io.mysql.proto.telemetry.v1alpha1;
+
+option go_package = "xdts.io/mysql/proto/telemetry/v1alpha1";
+
+import "proto/core/v1alpha1/generated.proto";
+import "google/protobuf/timestamp.proto";
+
+message NodeStatus {
+  string node_id = 1;
+  string pipeline_id = 2;
+  string stage = 3;
+  string status = 4;
+  string message = 5;
+  .xdts.io.mysql.proto.core.v1alpha1.Position position = 6;
+  google.protobuf.Timestamp at = 7;
+  uint64 epoch = 8;
+  uint64 generation = 9;
+  string leadership = 10;
+  // position_at is when position last changed. The Manager sets it when it takes the report in, and
+  // what a Node puts here is ignored.
+  google.protobuf.Timestamp position_at = 11;
+}
+
+message Metric {
+  string node_id = 1;
+  string pipeline_id = 2;
+  int64 selected = 3;
+  int64 extracted = 4;
+  int64 transformed = 5;
+  int64 loaded = 6;
+  int64 failed = 7;
+  int64 bytes = 8;
+  int64 delay_ms = 9;
+  int64 select_ms = 10;
+  int64 extract_ms = 11;
+  int64 transform_ms = 12;
+  int64 load_ms = 13;
+  google.protobuf.Timestamp at = 14;
+  string stage = 16;
+  repeated TableMetric tables = 17;
+  int64 skipped = 18;
+  string counter_epoch = 19;
+  uint64 counter_sequence = 20;
+  MetricCounters cumulative = 21;
+  int64 queue_delay_ms = 22;
+  int64 apply_delay_ms = 23;
+  bool has_queue_delay = 24;
+  bool has_apply_delay = 25;
+  int64 position_gap = 26;
+  bool has_position_gap = 27;
+  uint64 loop_filtered = 28;
+}
+
+message MetricCounters {
+  int64 selected = 1;
+  int64 extracted = 2;
+  int64 transformed = 3;
+  int64 loaded = 4;
+  int64 failed = 5;
+  int64 skipped = 6;
+  int64 bytes = 7;
+}
+
+message LogRecord {
+  string id = 1;
+  string node_id = 2;
+  string pipeline_id = 3;
+  string level = 4;
+  string message = 5;
+  map<string, string> fields = 6;
+  google.protobuf.Timestamp at = 7;
+}
+
+message AlarmEvent {
+  string id = 1;
+  string rule_id = 2;
+  string pipeline_id = 3;
+  string message = 4;
+  double value = 5;
+  bool recovered = 6;
+  google.protobuf.Timestamp at = 7;
+}
+
+message AuditRecord {
+  string id = 1;
+  string user_id = 2;
+  string action = 3;
+  string resource = 4;
+  google.protobuf.Timestamp at = 5;
+}
+
+message TableMetric {
+  string pair_id = 1;
+  string schema = 2;
+  string table = 3;
+  int64 inserted = 4;
+  int64 updated = 5;
+  int64 deleted = 6;
+  int64 rows = 7;
+  int64 bytes = 8;
+}
+
+// ConsistencyKey is the key of one row, as the text that a key command takes: one value for each key column, in
+// the order of the key columns. For a table that has no key it is the first values of the row.
+message ConsistencyKey {
+  repeated string values = 1;
+}
+
+// ConsistencyCounts is how many target tables of a check are in each state.
+message ConsistencyCounts {
+  int64 matched = 1;
+  int64 pending = 2;
+  int64 different = 3;
+  int64 incomplete = 4;
+  int64 unsupported = 5;
+  int64 failed = 6;
+  // repairing is how many tables were repaired and wait to be compared again.
+  int64 repairing = 7;
+}
+
+// ConsistencyProblem is a target table that is not known to be consistent, and what is known of it. A table
+// that matches leaves no record.
+message ConsistencyProblem {
+  string schema = 1;
+  string table = 2;
+  // source_tables are the tables of the source that land in this table, as schema.table.
+  repeated string source_tables = 3;
+  // status is PENDING, DIFFERENT, REPAIRING, INCOMPLETE, UNSUPPORTED or FAILED, and reason words it.
+  string status = 4;
+  string reason = 5;
+  // fingerprint is the fingerprint of the differences that made the table PENDING or DIFFERENT, and
+  // first_seen_at is when they were first seen.
+  string fingerprint = 6;
+  google.protobuf.Timestamp first_seen_at = 7;
+  uint64 source_rows = 8;
+  uint64 target_rows = 9;
+  uint64 source_only = 10;
+  uint64 target_only = 11;
+  uint64 changed = 12;
+  // partial says that the numbers are a lower bound.
+  bool partial = 13;
+  // keyless says that no key identifies a row of the table, so its rows are told apart by their content.
+  bool keyless = 14;
+  // repairable says whether the key commands can correct the rows of the table, and repair_reason why not.
+  bool repairable = 15;
+  string repair_reason = 16;
+  // The keys of the first rows that only the source has, that only the target has, and that differ.
+  repeated ConsistencyKey source_only_keys = 17;
+  repeated ConsistencyKey target_only_keys = 18;
+  repeated ConsistencyKey changed_keys = 19;
+  // source_table_count is how many tables of the source land in this table. source_tables names the first of them
+  // when there are many.
+  uint32 source_table_count = 20;
+  // repair_attempts is how many repairs of the table ended without bringing it to match. It starts again at 0 when
+  // a repair is seen to have brought the table nearer to matching, and is gone with the record when the table
+  // matches. last_repair_at is when the last repair of the table ended, and last_repair_total how many rows differed
+  // when it began.
+  uint32 repair_attempts = 21;
+  google.protobuf.Timestamp last_repair_at = 22;
+  uint64 last_repair_total = 23;
+  // more_differences says that the last repair named only some of the rows that differ.
+  bool more_differences = 24;
+}
+
+// ConsistencyCycle is the cycle of a check that is running. It says where the cycle is and holds what it has found
+// so far. The command that it waits for is in the outbox of the Manager, which holds what the next stage is made of.
+message ConsistencyCycle {
+  // kind is FULL, which covers every table, RECHECK, which covers the tables that are PENDING or REPAIRING, or REPAIR,
+  // which takes the keys of the rows that differ in the tables that it was asked to correct and sends the commands
+  // that correct them.
+  string kind = 1;
+  // manual says that a person started the cycle.
+  bool manual = 2;
+  google.protobuf.Timestamp started_at = 3;
+  // stage is the stage of the command that is waited for: SCAN, COMPARE, DETAIL_SOURCE or CLASSIFY, or REPAIR when
+  // it is a key command of a repair.
+  string stage = 4;
+  string command_id = 5;
+  string node_id = 6;
+  google.protobuf.Timestamp deadline = 7;
+  // cursor is the target table that the next scan goes on after, and busy is how many times the node answered
+  // that it was busy.
+  string cursor = 8;
+  int64 busy = 9;
+  // revision is the revision of the configuration of the pipeline that the cycle began with.
+  uint64 revision = 10;
+  ConsistencyCounts counts = 11;
+  repeated ConsistencyProblem problems = 12;
+  // tables are the target tables, as schema.table, that a RECHECK or a REPAIR covers.
+  repeated string tables = 13;
+  // slice_end is the target table that the slice that is being worked on ends with, which the cursor becomes when
+  // the slice has been through all the stages.
+  string slice_end = 14;
+  // select_node_id and load_node_id are the nodes that did the stages that read the source and the target, as far as
+  // the cycle has got.
+  string select_node_id = 15;
+  string load_node_id = 16;
+  // repair is what a REPAIR cycle sends once it has the keys, and how far it has got.
+  ConsistencyRepair repair = 17;
+}
+
+// ConsistencyRepair is what a REPAIR cycle does once it has the keys of the rows that differ: the key commands that
+// correct them, in the order that they are sent. The keys are the business's rows, so the public state of a check
+// does not carry this.
+message ConsistencyRepair {
+  // delete_extra says that the rows that only the target has may be deleted, and upsert that the pipeline takes rows
+  // in that are already at the target, which a command that copies rows needs.
+  bool delete_extra = 1;
+  bool upsert = 2;
+  // commands_left is how many more commands the cycle may plan.
+  int64 commands_left = 3;
+  // commands are in the order that they are sent. The one that is sent is the first that has no status, and the
+  // cycle waits for it with the id that command_id of the cycle holds.
+  repeated ConsistencyRepairCommand commands = 4;
+}
+
+// ConsistencyRepairCommand is one key command of a repair: the rows of one source table, by their keys, that are
+// copied to the target or deleted from it.
+message ConsistencyRepairCommand {
+  // schema and table are the target table whose rows the command corrects, and source_schema and source_table the
+  // table of the source that the command names.
+  string schema = 1;
+  string table = 2;
+  string source_schema = 3;
+  string source_table = 4;
+  // action is sync-keys or delete-keys.
+  string action = 5;
+  repeated string key_columns = 6;
+  repeated ConsistencyKey keys = 7;
+  // status is empty until the command is over, and then SUCCEEDED, FAILED, or SKIPPED when an earlier command for
+  // the same table failed and this one was not sent. message is what the node said of it.
+  string status = 8;
+  string message = 9;
+  // key_count is how many keys the command names. The public state leaves the keys out and keeps this.
+  int64 key_count = 10;
+}
+
+// ConsistencyState is what a check knows now. The Manager writes it, and a client only reads it.
+message ConsistencyState {
+  // id is the id of the check.
+  string id = 1;
+  string pipeline_id = 2;
+  // status is the worst status of the tables, or MATCH when every table that was covered matches.
+  string status = 3;
+  google.protobuf.Timestamp last_cycle_at = 4;
+  int64 last_cycle_ms = 5;
+  google.protobuf.Timestamp next_cycle_at = 6;
+  google.protobuf.Timestamp next_recheck_at = 7;
+  ConsistencyCounts counts = 8;
+  // bad_streak is how many cycles in a row ended with a table that is DIFFERENT or FAILED.
+  int64 bad_streak = 9;
+  // message says why the last cycle did not run or did not end.
+  string message = 10;
+  // config_revision is the revision of the configuration of the pipeline that the problems were found under.
+  uint64 config_revision = 11;
+  repeated ConsistencyProblem problems = 12;
+  ConsistencyCycle cycle = 13;
+  // truncated says that the check has more problems than it holds.
+  bool truncated = 14;
+  // next_repair_at is when the tables that the check is to correct by itself are looked at next. repair_window_at
+  // is when the hour began in which repair_sent commands were sent, which is what a check may send in an hour.
+  google.protobuf.Timestamp next_repair_at = 15;
+  google.protobuf.Timestamp repair_window_at = 16;
+  int64 repair_sent = 17;
+}
+
+// ConsistencySample is a row that a cycle found different, for the record of the cycle.
+message ConsistencySample {
+  string schema = 1;
+  string table = 2;
+  // kind is SOURCE_ONLY, TARGET_ONLY or CHANGED.
+  string kind = 3;
+  ConsistencyKey key = 4;
+}
+
+// ConsistencyResult is the record of one cycle of a check.
+message ConsistencyResult {
+  string id = 1;
+  string check_id = 2;
+  string pipeline_id = 3;
+  // kind is FULL, RECHECK or REPAIR, and manual says that a person started the cycle.
+  string kind = 4;
+  bool manual = 5;
+  string status = 6;
+  google.protobuf.Timestamp started_at = 7;
+  google.protobuf.Timestamp finished_at = 8;
+  int64 duration_ms = 9;
+  ConsistencyCounts counts = 10;
+  string select_node_id = 11;
+  string load_node_id = 12;
+  string message = 13;
+  repeated ConsistencySample samples = 14;
+  // repair_commands and repair_keys are how many key commands a REPAIR cycle sent, and how many keys they named.
+  int64 repair_commands = 15;
+  int64 repair_keys = 16;
+}

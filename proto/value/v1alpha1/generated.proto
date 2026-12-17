@@ -1,0 +1,37 @@
+// Protobuf schemas for the value API group. Regenerate Go bindings with make proto.
+syntax = "proto3";
+
+package xdts.io.mysql.proto.value.v1alpha1;
+
+option go_package = "xdts.io/mysql/proto/value/v1alpha1";
+
+import "google/protobuf/timestamp.proto";
+
+// SQLValue preserves integer precision and distinguishes SQL NULL and binary values.
+message SQLValue {
+  oneof value {
+    bool null_value = 1;
+    sint64 signed_value = 2;
+    uint64 unsigned_value = 3;
+    string decimal_value = 4;
+    bytes bytes_value = 5;
+    string string_value = 6;
+    bool bool_value = 7;
+    double double_value = 8;
+    google.protobuf.Timestamp time_value = 9;
+    SQLObject object_value = 10;
+    SQLList list_value = 11;
+  }
+}
+
+message SQLObject {
+  map<string, SQLValue> fields = 1;
+}
+
+message SQLList {
+  repeated SQLValue values = 1;
+}
+
+message StringGroup {
+  repeated string values = 1;
+}

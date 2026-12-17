@@ -1,0 +1,351 @@
+// Protobuf schemas for the core API group. Regenerate Go bindings with make proto.
+syntax = "proto3";
+
+package xdts.io.mysql.proto.core.v1alpha1;
+
+option go_package = "xdts.io/mysql/proto/core/v1alpha1";
+
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/descriptor.proto";
+
+// config_key maps a versioned configuration field to the flattened JSON key
+// used by the process loader. Values intentionally use protobuf JSON names.
+extend google.protobuf.FieldOptions {
+  string config_key = 51001;
+  bool omit_empty = 51002;
+}
+
+message SystemInfo {
+  string os = 1;
+  string architecture = 2;
+  int64 cpus = 3;
+  int64 goroutines = 4;
+  uint64 heap_alloc = 5;
+  uint64 heap_sys = 6;
+  int64 uptime_seconds = 7;
+  int64 workers = 8;
+  string version = 9;
+  // capabilities advertises supported commands, including verify and verify-repair.
+  repeated string capabilities = 10;
+}
+
+message Node {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  bool enabled = 4;
+  string status = 6;
+  google.protobuf.Timestamp last_seen = 7;
+  uint64 config_revision = 8;
+  SystemInfo system = 9;
+  string advertise = 10;
+  string listen = 11;
+  reserved 12;
+}
+
+message DataSource {
+  string id = 1;
+  string name = 2;
+  string host = 3;
+  int64 port = 4;
+  string username = 5;
+  string password = 6;
+  string charset = 7;
+  bool tls = 8;
+  map<string, string> properties = 9;
+  string description = 10;
+  string node_id = 11;
+}
+
+message TableConfig {
+  string schema = 1;
+  string name = 2;
+  repeated string key_columns = 3;
+}
+
+message ColumnPair {
+  string source = 1;
+  string target = 2;
+  string match_mode = 3;
+  string source_table = 4;
+  string target_table = 5;
+}
+
+message DataMediaPair {
+  string id = 1;
+  reserved 2;
+  TableConfig source_table = 3;
+  TableConfig target_table = 4;
+  string column_mode = 5;
+  repeated ColumnPair columns = 6;
+  reserved 7, 8;
+  reserved "filter";
+  int64 pull_weight = 9;
+  int64 push_weight = 10;
+  string description = 11;
+  reserved 12, 13;
+  string script_id = 14;
+}
+
+// Mapping stores one reusable library/table route with table-scoped columns.
+message Mapping {
+  string id = 1;
+  string name = 2;
+  reserved 3;
+  reserved "rules";
+  string description = 4;
+  TableConfig source_table = 5;
+  TableConfig target_table = 6;
+  string column_mode = 7;
+  repeated ColumnPair columns = 8;
+  reserved 9, 12, 13;
+  int64 pull_weight = 10;
+  int64 push_weight = 11;
+  string script_id = 14;
+}
+
+message Channel {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  string status = 4;
+  string sync_mode = 5;
+  string sync_consistency = 6;
+  bool enable_remedy = 7;
+  bool home = 8;
+  int64 remedy_delay_seconds = 9;
+}
+
+message Position {
+  string file = 1;
+  uint32 offset = 2;
+  string gtid = 3;
+}
+
+message PipelineParameters {
+  string selector_mode = 1;
+  int64 batch_size = 2;
+  int64 parallelism = 3;
+  int64 poll_interval_ms = 4;
+  int64 retry_limit = 5;
+  bool sync_ddl = 6;
+  string conflict_policy = 7;
+  uint32 server_id = 8;
+  Position start_position = 9;
+  bool home = 10;
+  uint64 position_epoch = 11;
+  bool dry_run = 12;
+  bool skip_select_exception = 13;
+  bool skip_load_exception = 14;
+  bool skip_ddl_exception = 15;
+  bool skip_no_row = 16;
+  bool use_table_transform = 17;
+  int64 load_batch_size = 19;
+  string fullsync_mode = 20;
+  int64 pending_max_bytes = 21;
+  int64 fullsync_rows_per_second = 22;
+  bool full_column_match = 23;
+  int64 max_events_per_second = 24;
+  int64 max_write_qps = 25;
+}
+
+message Pipeline {
+  string id = 1;
+  string channel_id = 2;
+  string name = 3;
+  string description = 4;
+  repeated string select_nodes = 5;
+  repeated string extract_nodes = 6;
+  repeated string load_nodes = 7;
+  PipelineParameters parameters = 8;
+  bool checkpoint_initialized = 9;
+  string source_id = 10;
+  string target_id = 11;
+  reserved 12;
+  reserved "mapping_id";
+  repeated string mapping_ids = 13;
+}
+
+message AlarmRule {
+  string id = 1;
+  string pipeline_id = 2;
+  string name = 3;
+  string monitor_name = 4;
+  double threshold = 5;
+  int64 interval_seconds = 6;
+  bool enabled = 7;
+  string receiver = 8;
+  bool auto_recovery = 9;
+  string description = 10;
+  // match lists the keywords, separated by commas, that an EXCEPTION rule looks for in the text of an error.
+  string match = 11;
+  // periods lists the times of the day, as HH:MM-HH:MM separated by commas, in which the rule is active.
+  string periods = 12;
+  // recovery_threshold is how many times the Manager must find the condition of the rule to hold, counting
+  // once every 10 seconds, or once for each matching error of an EXCEPTION rule, before it restarts the
+  // pipeline by itself. It is read when auto_recovery is set, and 0 then means 3.
+  int64 recovery_threshold = 13;
+  // recovery_limit is how many times the Manager restarts the pipeline by itself for one run of the
+  // condition. It is read when auto_recovery is set, and 0 then means 3.
+  int64 recovery_limit = 14;
+}
+
+// ConsistencyCheck configures the periodic comparison of the rows that a pipeline wrote to its target with the
+// rows of its source. It holds only what a person writes. What the comparison found is in ConsistencyState,
+// which the Manager writes and a client only reads.
+message ConsistencyCheck {
+  string id = 1;
+  string pipeline_id = 2;
+  string name = 3;
+  string description = 4;
+  bool enabled = 5;
+  // interval_seconds is the shortest time between the starts of two cycles.
+  int64 interval_seconds = 6;
+  // recheck_seconds is how long a table whose difference was seen for the first time waits to be compared again.
+  int64 recheck_seconds = 7;
+  // max_rows is the most rows that one target table may hold for the check to cover it.
+  int64 max_rows = 8;
+  // include and exclude are patterns, with * and ?, of the names schema.table of the target tables. A check
+  // with no include covers every target table of the pipeline.
+  repeated string include = 9;
+  repeated string exclude = 10;
+  // consistency_mode is EVENTUAL: both sides are read as they are, and a difference has to be seen twice.
+  string consistency_mode = 11;
+  // auto_repair says that a table whose difference was confirmed is corrected by the Manager itself, with the key
+  // commands that correct rows by their keys. Without it a difference is reported, and a person may ask for a repair.
+  bool auto_repair = 12;
+  // repair_delete says that an automatic repair may delete the rows that only the target has. Without it those rows
+  // are reported and left alone, as they may be written by someone else.
+  bool repair_delete = 13;
+  // repair_limit is the most keys that one repair corrects of one table. It is 1000 when it is 0.
+  int64 repair_limit = 14;
+}
+
+// AccessRole grants feature-level read or write access. Built-ins are implicit.
+message AccessRole {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  map<string, string> permissions = 4;
+}
+
+message User {
+  string id = 1;
+  string username = 2;
+  string password = 3;
+  string role = 4;
+  string real_name = 5;
+  string department = 6;
+  bool enabled = 7;
+}
+
+// NotificationReceiver is an independently managed alarm destination.
+message NotificationReceiver {
+  string id = 1;
+  string name = 2;
+  string kind = 3;
+  string url = 4;
+  string secret = 5;
+  string description = 6;
+  bool default = 7;
+  bool configured = 8;
+  bool signed = 9;
+}
+
+// Script stores a reusable Lua processor.
+message Script {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  string script = 4;
+  int64 timeout_ms = 5;
+}
+
+// ManagerConfiguration is the versioned manager bootstrap document.
+message ManagerConfiguration {
+  string apiVersion = 1;
+  string kind = 2;
+  ManagerConfigurationSpec spec = 3;
+}
+
+// NodeConfiguration is the versioned node bootstrap document.
+message NodeConfiguration {
+  string apiVersion = 1;
+  string kind = 2;
+  NodeConfigurationSpec spec = 3;
+}
+
+message ManagerConfigurationSpec {
+  reserved 1;
+  reserved "amqp";
+  P2PConfiguration p2p = 4 [(config_key) = "p2p"];
+  LogConfiguration log = 2 [(config_key) = "log", (omit_empty) = true];
+  ManagerBootstrap manager = 3 [(config_key) = "manager"];
+}
+
+message NodeConfigurationSpec {
+  reserved 1;
+  reserved "amqp";
+  P2PConfiguration p2p = 4 [(config_key) = "p2p"];
+  LogConfiguration log = 2 [(config_key) = "log", (omit_empty) = true];
+  NodeBootstrap node = 3 [(config_key) = "node"];
+}
+
+// P2PConfiguration configures direct authenticated peer communication.
+message P2PConfiguration {
+  string listen = 1 [(config_key) = "listen"];
+  string advertise = 2 [(config_key) = "advertise"];
+  optional string managers = 3 [(config_key) = "managers", (omit_empty) = true];
+  optional string publishTimeout = 4 [(config_key) = "publishTimeout", (omit_empty) = true];
+  optional int64 retryLimit = 5 [(config_key) = "retryLimit", (omit_empty) = true];
+  reserved 6 to 9;
+}
+
+// LogConfiguration configures xslog output and owned file rotation.
+message LogConfiguration {
+  optional string level = 1 [(config_key) = "level", (omit_empty) = true];
+  optional string file = 2 [(config_key) = "file", (omit_empty) = true];
+  optional int64 maxSizeMB = 3 [(config_key) = "maxSizeMB", (omit_empty) = true];
+  optional int64 maxBackups = 4 [(config_key) = "maxBackups", (omit_empty) = true];
+  optional int64 maxAgeDays = 5 [(config_key) = "maxAgeDays", (omit_empty) = true];
+  optional int64 rotationHours = 6 [(config_key) = "rotationHours", (omit_empty) = true];
+  optional string compression = 7 [(config_key) = "compression", (omit_empty) = true];
+}
+
+// ManagerBootstrap specifies the manager listener and bootstrap credentials.
+message ManagerBootstrap {
+  string schemaDSN = 1 [(config_key) = "schemaDSN"];
+  optional string listen = 2 [(config_key) = "listen", (omit_empty) = true];
+  string adminUsername = 3 [(config_key) = "adminUsername"];
+  string adminPassword = 4 [(config_key) = "adminPassword"];
+  optional string sessionTTL = 5 [(config_key) = "sessionTTL", (omit_empty) = true];
+  optional string heartbeatTimeout = 6 [(config_key) = "heartbeatTimeout", (omit_empty) = true];
+  // pprofListen is the loopback IP address and port of the optional Go profiling
+  // listener. Empty disables it; the console port never serves profiles.
+  optional string pprofListen = 7 [(config_key) = "pprofListen", (omit_empty) = true];
+  // tlsCertFile and tlsKeyFile make the console port serve HTTPS with this
+  // certificate chain and private key. Both are set or neither is.
+  optional string tlsCertFile = 8 [(config_key) = "tlsCertFile", (omit_empty) = true];
+  optional string tlsKeyFile = 9 [(config_key) = "tlsKeyFile", (omit_empty) = true];
+  // historyRetention is how long the Manager keeps the logs, metrics and alarms of its history, as a
+  // duration such as 720h and at least 24h. Empty keeps them for good. Commands, which answer a late
+  // acknowledgement, and audit records are kept whatever this says.
+  optional string historyRetention = 10 [(config_key) = "historyRetention", (omit_empty) = true];
+  reserved 11;
+}
+
+// NodeBootstrap specifies node identity and local storage.
+message NodeBootstrap {
+  string id = 1 [(config_key) = "id"];
+  optional string name = 2 [(config_key) = "name", (omit_empty) = true];
+  // Runtime-only signing key loaded from the node credential directory.
+  string message_key = 3;
+  optional string heartbeatInterval = 4 [(config_key) = "heartbeatInterval", (omit_empty) = true];
+  StorageConfiguration storage = 5 [(config_key) = "storage", (omit_empty) = true];
+  // enrollmentToken authorizes one enrollment within 24 hours of issuance.
+  optional string enrollmentToken = 6 [(config_key) = "enrollmentToken", (omit_empty) = true];
+}
+
+message StorageConfiguration {
+  string path = 1 [(config_key) = "path"];
+}

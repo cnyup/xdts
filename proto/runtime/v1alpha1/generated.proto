@@ -1,0 +1,304 @@
+// Protobuf schemas for the runtime API group. Regenerate Go bindings with make proto.
+syntax = "proto3";
+
+package xdts.io.mysql.proto.runtime.v1alpha1;
+
+option go_package = "xdts.io/mysql/proto/runtime/v1alpha1";
+
+import "proto/core/v1alpha1/generated.proto";
+import "proto/data/v1alpha1/generated.proto";
+import "proto/telemetry/v1alpha1/generated.proto";
+import "google/protobuf/timestamp.proto";
+
+// Envelope signs the versioned identity and one strongly typed message payload.
+message Envelope {
+  uint32 version = 1;
+  string id = 2;
+  string kind = 3;
+  string node_id = 4;
+  string pipeline_id = 5;
+  uint64 revision = 6;
+  google.protobuf.Timestamp at = 7;
+  bytes signature = 8;
+  oneof payload {
+    Hello hello = 20;
+    RuntimeConfig config = 21;
+    Ack config_ack = 22;
+    Command command = 23;
+    Ack command_ack = 24;
+    Hello heartbeat = 25;
+    .xdts.io.mysql.proto.telemetry.v1alpha1.NodeStatus status = 26;
+    .xdts.io.mysql.proto.telemetry.v1alpha1.Metric metrics = 27;
+    .xdts.io.mysql.proto.telemetry.v1alpha1.LogRecord log = 28;
+    .xdts.io.mysql.proto.data.v1alpha1.DataBatch data = 29;
+    Ack data_ack = 30;
+    PipelineControl control = 31;
+  }
+  // Required API kind metadata is included in the envelope signature.
+  string api_version = 100;
+  string resource_kind = 101;
+}
+
+message Command {
+  .xdts.io.mysql.proto.core.v1alpha1.DataSource source_config = 1;
+  string id = 2;
+  string node_id = 3;
+  string pipeline_id = 4;
+  string source_id = 5;
+  string action = 6;
+  .xdts.io.mysql.proto.core.v1alpha1.Position position = 7;
+  string status = 8;
+  string message = 9;
+  google.protobuf.Timestamp at = 10;
+  google.protobuf.Timestamp completed_at = 11;
+  string schema = 12;
+  string table = 13;
+  MetadataResult metadata = 14;
+  FullSyncProgress full_sync = 15;
+  // Arguments of sync-keys and delete-keys: the columns that make up the key of
+  // schema.table, and the key of each row to correct as one value per key column.
+  repeated string key_columns = 16;
+  repeated KeyTuple keys = 17;
+  // Argument of verify: one stage of a consistency check. A node answers it with Ack.verify and keeps nothing
+  // of it in its state.
+  VerifyRequest verify = 18;
+}
+
+// KeyTuple holds the values of one key, in the order of the key columns of the command.
+message KeyTuple {
+  repeated string values = 1;
+}
+
+// VerifyRequest asks a node for one stage of a consistency check of a pipeline. The stage decides which fields
+// are read: SCAN and DETAIL_SOURCE go to the node that selects, COMPARE and CLASSIFY to the node that loads.
+message VerifyRequest {
+  string stage = 1;
+  // deadline is when the request stops being worth answering. A node refuses a request that is past it.
+  google.protobuf.Timestamp deadline = 2;
+  // SCAN: the target tables to check, as schema.table wildcards. Without include every table is checked, and
+  // exclude takes tables out again.
+  repeated string include = 3;
+  repeated string exclude = 4;
+  // SCAN: the slice of tables starts after this target table, as schema.table. It is empty for the first slice.
+  string cursor = 5;
+  // SCAN: how many rows one target table may hold, how many tables and how many bytes of digests one slice
+  // holds at most.
+  uint64 max_rows = 6;
+  uint32 max_units = 7;
+  uint32 max_bytes = 8;
+  // COMPARE, DETAIL_SOURCE, CLASSIFY: the tables to work on, as SCAN described them and as the previous stage
+  // answered for them.
+  repeated VerifyUnit units = 9;
+  // CLASSIFY: how many keys of each kind the answer names.
+  uint32 sample_limit = 10;
+}
+
+// VerifyUnit is one target table of a check and what the stages know of it. A request fills the fields that the
+// stage takes in, an answer the fields that it gives back.
+message VerifyUnit {
+  string schema = 1;
+  string table = 2;
+  // The source tables that land in the target table, as schema.table.
+  repeated string source_tables = 3;
+  // status is empty when the stage judged the table. Otherwise it says why it did not: UNSUPPORTED for a table
+  // that a check cannot take, INCOMPLETE for a table that was too large or changed while it was read, FAILED
+  // for a table that could not be read. reason words it.
+  string status = 4;
+  string reason = 5;
+  // SCAN answer, COMPARE request: the rows that the source tables hold once the mapping and the script have
+  // been applied, the number of buckets of the digest, the compared columns under their target names with the
+  // value family of each, the columns that identify a row, and the digest: 20 bytes for each bucket, the number
+  // of rows, then the sum and the xor of their hashes.
+  uint64 source_rows = 6;
+  uint32 buckets = 7;
+  repeated string columns = 8;
+  repeated string families = 9;
+  repeated string key_columns = 10;
+  bytes digest = 11;
+  // keyless says that no key identifies a row, so a row is identified by its whole content. repairable says
+  // whether the key commands can correct the rows of the table, and repair_reason why they cannot.
+  bool keyless = 12;
+  bool repairable = 13;
+  string repair_reason = 14;
+  // COMPARE answer: the rows of the target, the buckets in which it differs, and a fingerprint of those
+  // differences, which changes when the rows that differ change. DETAIL_SOURCE and CLASSIFY take the buckets in.
+  uint64 target_rows = 15;
+  repeated uint32 different = 16;
+  string fingerprint = 17;
+  // DETAIL_SOURCE answer, CLASSIFY request: the rows of the source in the differing buckets. partial says that
+  // more buckets differ than were looked at, or more rows were found than an answer holds, so the numbers of the
+  // answer are a lower bound.
+  repeated VerifyRow lines = 18;
+  bool partial = 19;
+  // CLASSIFY answer: how many rows only the source has, only the target has, or both have with different
+  // content, and the keys of the first of each kind.
+  uint64 source_only = 20;
+  uint64 target_only = 21;
+  uint64 changed = 22;
+  repeated KeyTuple source_only_keys = 23;
+  repeated KeyTuple target_only_keys = 24;
+  repeated KeyTuple changed_keys = 25;
+}
+
+// VerifyRow identifies one row of a table: by a hash of its key and a hash of its content, and by its key as text.
+message VerifyRow {
+  fixed64 key_hash = 1;
+  fixed64 row_hash = 2;
+  // key holds the values of the key as text, in the order of the key columns of the unit. For a unit without a
+  // key it holds the first values of the row.
+  repeated string key = 3;
+}
+
+// VerifyResult is what a node answers to a VerifyRequest.
+message VerifyResult {
+  string stage = 1;
+  repeated VerifyUnit units = 2;
+  // SCAN: the target table that the next slice starts after, or empty when no table follows.
+  string cursor = 3;
+  bool done = 4;
+}
+
+message FullSyncProgress {
+  string stage = 1;
+  uint64 tables = 2;
+  uint64 scanned_rows = 3;
+  uint64 loaded_rows = 4;
+  uint64 total_batches = 5;
+  uint64 completed_batches = 6;
+  uint64 attempt = 7;
+  uint64 estimated_rows = 8;
+}
+
+message Snapshot {
+  uint64 revision = 1;
+  repeated .xdts.io.mysql.proto.core.v1alpha1.Node nodes = 2;
+  repeated .xdts.io.mysql.proto.core.v1alpha1.DataSource sources = 3;
+  repeated .xdts.io.mysql.proto.core.v1alpha1.Channel channels = 5;
+  repeated .xdts.io.mysql.proto.core.v1alpha1.Pipeline pipelines = 6;
+  repeated .xdts.io.mysql.proto.core.v1alpha1.Mapping mappings = 7;
+  repeated .xdts.io.mysql.proto.core.v1alpha1.AlarmRule alarm_rules = 8;
+  repeated .xdts.io.mysql.proto.core.v1alpha1.User users = 9;
+  repeated .xdts.io.mysql.proto.telemetry.v1alpha1.NodeStatus statuses = 10;
+  repeated .xdts.io.mysql.proto.telemetry.v1alpha1.Metric metrics = 11;
+  repeated .xdts.io.mysql.proto.telemetry.v1alpha1.LogRecord logs = 12;
+  repeated .xdts.io.mysql.proto.telemetry.v1alpha1.AlarmEvent alarms = 13;
+  repeated Command commands = 14;
+  repeated .xdts.io.mysql.proto.telemetry.v1alpha1.AuditRecord audit = 15;
+  repeated .xdts.io.mysql.proto.core.v1alpha1.NotificationReceiver notification_receivers = 17;
+  repeated .xdts.io.mysql.proto.core.v1alpha1.Script scripts = 18;
+  // consistency_checks are what a person wrote. consistency_states and consistency_results are what the Manager
+  // found by them: a client reads them and never writes them.
+  repeated .xdts.io.mysql.proto.core.v1alpha1.ConsistencyCheck consistency_checks = 19;
+  repeated .xdts.io.mysql.proto.telemetry.v1alpha1.ConsistencyState consistency_states = 20;
+  repeated .xdts.io.mysql.proto.telemetry.v1alpha1.ConsistencyResult consistency_results = 21;
+  repeated .xdts.io.mysql.proto.core.v1alpha1.AccessRole roles = 22;
+}
+
+message PairConfig {
+  .xdts.io.mysql.proto.core.v1alpha1.DataMediaPair pair = 1;
+  .xdts.io.mysql.proto.core.v1alpha1.DataSource source = 2;
+  .xdts.io.mysql.proto.core.v1alpha1.DataSource target = 3;
+  .xdts.io.mysql.proto.core.v1alpha1.Script script = 4;
+}
+
+message PipelineConfig {
+  .xdts.io.mysql.proto.core.v1alpha1.Pipeline pipeline = 1;
+  .xdts.io.mysql.proto.core.v1alpha1.Channel channel = 2;
+  repeated PairConfig pairs = 3;
+  string token = 4;
+  // Computed by the manager from the full data-source graph.
+  bool loop_protected = 5;
+}
+
+message PipelineConfigRevision {
+  uint64 revision = 1;
+  PipelineConfig config = 2;
+}
+
+message RuntimeConfig {
+  uint64 revision = 1;
+  string node_id = 2;
+  repeated PipelineConfig pipelines = 3;
+  repeated .xdts.io.mysql.proto.core.v1alpha1.DataSource sources = 4;
+  repeated PipelineConfigRevision history = 5;
+}
+
+message Ack {
+  string id = 1;
+  uint64 revision = 2;
+  bool success = 3;
+  string message = 4;
+  .xdts.io.mysql.proto.core.v1alpha1.Position position = 5;
+  MetadataResult metadata = 6;
+  FullSyncProgress full_sync = 7;
+  // The answer to a verify command.
+  VerifyResult verify = 8;
+}
+
+message Hello {
+  string name = 1;
+  uint64 revision = 2;
+  string version = 3;
+  .xdts.io.mysql.proto.core.v1alpha1.SystemInfo system = 4;
+}
+
+message PipelineControl {
+  string id = 1;
+  string pipeline_id = 2;
+  string kind = 3;
+  uint64 epoch = 4;
+  uint64 generation = 5;
+  string leadership = 6;
+  .xdts.io.mysql.proto.core.v1alpha1.Position position = 7;
+  string source_id = 8;
+  string batch_id = 9;
+  bool initialized = 10;
+  map<string,string> file_inventory = 11;
+  map<string,string> file_changes = 12;
+  string correlation_id = 13;
+  bool accepted = 14;
+  PipelineControl committed = 15;
+}
+
+message MetadataResult {
+  repeated string schemas = 1;
+  repeated TableMetadata tables = 2;
+  repeated ColumnMetadata columns = 3;
+}
+
+message TableMetadata {
+  string schema = 1;
+  string name = 2;
+}
+
+message ColumnMetadata {
+  string name = 1;
+  string data_kind = 2;
+  bool nullable = 3;
+  bool primary_key = 4;
+}
+
+// Request transfers an HTTP operation to the manager owner.
+message Request {
+  string api_version = 1;
+  string action = 2;
+  string method = 3;
+  string resource = 4;
+  string id = 5;
+  bytes body = 6;
+  string user_id = 7;
+  string session_id = 8;
+}
+
+// Response is the manager owner's encoded HTTP result.
+message Response {
+  int32 status = 1;
+  bytes body = 2;
+  string error = 3;
+}
+
+// DeliveryResult completes one durable publication or notification claim.
+message DeliveryResult {
+  string token = 1;
+  bool sent = 2;
+}

@@ -1,0 +1,83 @@
+// HTTP resource schemas. Regenerate Go bindings with make proto.
+syntax = "proto3";
+
+package xdts.io.mysql.proto.meta.v1;
+
+option go_package = "xdts.io/mysql/proto/meta/v1";
+
+// KindMeta identifies the version and schema of a resource.
+message KindMeta {
+  string apiVersion = 1;
+  string kind = 2;
+}
+// ListMeta reserves collection metadata without claiming unsupported pagination
+// or resource version semantics.
+message ListMeta {
+}
+
+// Status describes the result of an operation or an API error.
+message Status {
+  string apiVersion = 1;
+  string kind = 2;
+  ListMeta metadata = 3;
+  string status = 4;
+  string message = 5;
+  string reason = 6;
+  StatusDetails details = 7;
+  int32 code = 8;
+}
+
+// StatusDetails identifies the resource or fields responsible for a failure.
+message StatusDetails {
+  string name = 1;
+  string group = 2;
+  string kind = 3;
+  repeated StatusCause causes = 4;
+}
+
+// StatusCause describes a rejected resource field.
+message StatusCause {
+  string reason = 1;
+  string message = 2;
+  string field = 3;
+}
+
+// APIResourceList advertises the resources served by one API version.
+message APIResourceList {
+  string apiVersion = 1;
+  string kind = 2;
+  string groupVersion = 3;
+  repeated APIResource resources = 4;
+}
+
+// APIResource describes a cluster-scoped schema and its supported POST actions.
+message APIResource {
+  string name = 1;
+  string singularName = 2;
+  bool namespaced = 3;
+  string kind = 4;
+  repeated string verbs = 5;
+  repeated string actions = 6;
+}
+
+// APIGroupList advertises the available resource groups.
+message APIGroupList {
+  string apiVersion = 1;
+  string kind = 2;
+  repeated APIGroup groups = 3;
+}
+
+// APIGroup advertises the versions served for one resource group.
+message APIGroup {
+  string apiVersion = 1;
+  string kind = 2;
+  string name = 3;
+  repeated GroupVersionForDiscovery versions = 4;
+  GroupVersionForDiscovery preferredVersion = 5;
+}
+
+// GroupVersionForDiscovery identifies a served schema version.
+message GroupVersionForDiscovery {
+  string groupVersion = 1;
+  string version = 2;
+}
