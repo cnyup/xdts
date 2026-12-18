@@ -11,6 +11,7 @@ import (
 	"github.com/go-mysql-org/go-mysql/mysql"
 	apiv1alpha1 "xdts.io/mysql/proto/api/v1alpha1"
 
+	"xdts.io/mysql/internal/engine/database"
 	"xdts.io/mysql/internal/iproto"
 	"xdts.io/mysql/internal/manager/auth"
 	"xdts.io/mysql/internal/manager/pki"
@@ -30,7 +31,11 @@ func (m *Manager) handleReadRequest(req *runtimev1alpha1.Request) *runtimev1alph
 		}
 		return m.handleMetricTotalsRequest()
 	}
-	s := publicCollection(m.state.Snapshot, req.Resource, req.Id)
+	source := m.state.Snapshot
+	if req.Resource == "statuses" {
+		source = &runtimev1alpha1.Snapshot{Statuses: m.pipelineStatusView()}
+	}
+	s := publicCollection(source, req.Resource, req.Id)
 	value, ok := resources.ReadSnapshot(s, req.Resource, req.Id)
 	if !ok {
 		return resources.Failure(404, "resource not found")
@@ -57,7 +62,7 @@ func (m *Manager) applyWrite(req *runtimev1alpha1.Request, forceNodeDeletion boo
 	rollback := func(err error) (*runtimev1alpha1.Response, bool) {
 		m.state = old
 		status := 400
-		if errors.Is(err, errFullSyncConflict) || errors.Is(err, errNodeStillOnline) {
+		if errors.Is(err, errFullSyncConflict) || errors.Is(err, errNodeStillOnline) || errors.Is(err, errTargetOrderDrain) {
 			status = 409
 		}
 		if err.Error() == "resource not found" {
@@ -76,6 +81,7 @@ func (m *Manager) applyWrite(req *runtimev1alpha1.Request, forceNodeDeletion boo
 		}
 	}
 	var result any
+	var targetOrderChanges map[string]bool
 	configChanged := true
 	createdID := ""
 	if req.Method == http.MethodPost {
@@ -165,14 +171,40 @@ func (m *Manager) applyWrite(req *runtimev1alpha1.Request, forceNodeDeletion boo
 			if value.NodeId == "" {
 				return rollback(errors.New("source node is required"))
 			}
+			receiptSchema := value.Properties[database.AtomicReceiptSchemaProperty]
+			receiptGC, hasReceiptGC := value.Properties[database.AtomicReceiptGCProperty]
+			commandReceiptGC, hasCommandReceiptGC := value.Properties[database.AtomicCommandReceiptGCProperty]
+			var previousReceiptSchema string
+			var previousReceiptGC string
+			var previousCommandReceiptGC string
 			if req.Method == "PUT" {
 				for _, before := range old.Snapshot.Sources {
-					if before.Id == value.Id && before.NodeId != "" && before.NodeId != value.NodeId {
+					if before.Id != value.Id {
+						continue
+					}
+					if before.NodeId != "" && before.NodeId != value.NodeId {
 						return rollback(errors.New("source node ownership is immutable; create a new source"))
 					}
-					if before.Id == value.Id && sourceIdentityChanged(before, value) {
-						if m.sourceIdentityInitialized(value.Id) {
-							return rollback(errors.New("initialized pipeline source server identity cannot change; create a new source and pipeline and run full synchronization"))
+					if sourceIdentityChanged(before, value) && m.sourceIdentityInitialized(value.Id) {
+						return rollback(errors.New("initialized pipeline source server identity cannot change; create a new source and pipeline and run full synchronization"))
+					}
+					previousReceiptSchema = before.Properties[database.AtomicReceiptSchemaProperty]
+					previousReceiptGC = before.Properties[database.AtomicReceiptGCProperty]
+					previousCommandReceiptGC = before.Properties[database.AtomicCommandReceiptGCProperty]
+					if previousReceiptSchema != "" && previousReceiptSchema != receiptSchema && m.sourceIdentityInitialized(value.Id) {
+						return rollback(errors.New("cannot change the atomic receipt schema of an initialized pipeline endpoint"))
+					}
+					break
+				}
+			}
+			if receiptSchema != "" && receiptSchema != previousReceiptSchema || hasReceiptGC && receiptGC != previousReceiptGC || hasCommandReceiptGC && commandReceiptGC != previousCommandReceiptGC {
+				if err := m.ensureAtomicReceiptNodes(hasReceiptGC || hasCommandReceiptGC, hasCommandReceiptGC, value.NodeId); err != nil {
+					return rollback(err)
+				}
+				for _, pipeline := range s.Pipelines {
+					if pipeline.SourceId == value.Id || pipeline.TargetId == value.Id {
+						if err := m.ensureAtomicReceiptNodes(hasReceiptGC || hasCommandReceiptGC, hasCommandReceiptGC, pipelineNodes(pipeline)...); err != nil {
+							return rollback(err)
 						}
 					}
 				}
@@ -237,13 +269,19 @@ func (m *Manager) applyWrite(req *runtimev1alpha1.Request, forceNodeDeletion boo
 		var input apiv1alpha1.ChannelStateRequest
 		err = resources.DecodeStrict(req.Body, &input)
 		found := false
-		for i := range s.Channels {
-			if s.Channels[i].Id == req.Id {
-				if err == nil && s.Channels[i].Status == "STOP" && input.Status == "PAUSE" {
+		for _, channel := range s.Channels {
+			if channel.Id == req.Id {
+				if err == nil && channel.Status == "STOP" && input.Status == "PAUSE" {
 					return resources.Failure(http.StatusConflict, "stopped channel cannot be paused"), false
 				}
-				s.Channels[i].Status = input.Status
-				result = iproto.CloneMessage(s.Channels[i])
+				if err == nil && input.Status == "START" && channel.Status != "START" {
+					targetOrderChanges, err = m.targetOrderOnStart(channel.Id)
+					if err != nil {
+						return rollback(err)
+					}
+				}
+				channel.Status = input.Status
+				result = iproto.CloneMessage(channel)
 				found = true
 			}
 		}
@@ -287,6 +325,10 @@ func (m *Manager) applyWrite(req *runtimev1alpha1.Request, forceNodeDeletion boo
 			}
 			if err := validation.NormalizePipelineNodes(value); err != nil {
 				return rollback(err)
+			}
+			if previous != nil && !slices.Equal(previous.SelectNodes, value.SelectNodes) {
+				// Moving the Select assignment already requires the old route to be drained.
+				targetOrderChanges = map[string]bool{value.Id: false}
 			}
 			if err := m.validatePipelineCheckpoint(value, previous); err != nil {
 				return rollback(err)
@@ -462,6 +504,10 @@ func (m *Manager) applyWrite(req *runtimev1alpha1.Request, forceNodeDeletion boo
 	}
 	s.Revision++
 	if configChanged {
+		if err := m.archiveTargetOrderChanges(targetOrderChanges); err != nil {
+			return rollback(err)
+		}
+		m.prunePipelineConfigurationObservations()
 		if err := m.queueNodeConfigurations(); err != nil {
 			return rollback(err)
 		}
@@ -660,7 +706,7 @@ func (m *Manager) handleCommandRequest(req *runtimev1alpha1.Request) (*runtimev1
 	if err := resources.DecodeStrict(req.Body, &cmd); err != nil {
 		return resources.Failure(400, err.Error()), false
 	}
-	if cmd.SourceConfig != nil || cmd.Metadata != nil || cmd.FullSync != nil {
+	if cmd.SourceConfig != nil || cmd.Metadata != nil || cmd.FullSync != nil || cmd.SnapshotResume {
 		return resources.Failure(400, "command credentials and progress are owned by manager and node"), false
 	}
 	pendingCount := 0
@@ -672,18 +718,22 @@ func (m *Manager) handleCommandRequest(req *runtimev1alpha1.Request) (*runtimev1
 	if pendingCount >= maxPendingCommands {
 		return resources.Failure(429, "too many pending commands"), false
 	}
-	found := false
-	for _, n := range m.state.Snapshot.Nodes {
-		if n.Id == req.Id && n.Enabled {
-			found = true
-		}
-	}
-	if !found {
+	nodeIndex := slices.IndexFunc(m.state.Snapshot.Nodes, func(node *corev1alpha1.Node) bool { return node.Id == req.Id && node.Enabled })
+	if nodeIndex < 0 {
 		return resources.Failure(404, "enabled node not found"), false
 	}
 	if !validation.CommandAction(cmd.Action) {
 		return resources.Failure(400, "unsupported command action"), false
 	}
+	if cmd.FullSyncCompletion != "" {
+		if !isFullSyncAction(cmd.Action) || !slices.Contains([]string{runtimev1alpha1.FullSyncKeepPaused, runtimev1alpha1.FullSyncStartIncremental}, cmd.FullSyncCompletion) {
+			return resources.Failure(400, "invalid full sync completion action"), false
+		}
+		if !slices.Contains(m.state.Snapshot.Nodes[nodeIndex].GetSystem().GetCapabilities(), runtimev1alpha1.CapabilityBoundedFullSync) {
+			return resources.Failure(409, "the select node does not support bounded full sync"), false
+		}
+	}
+	var found bool
 	if isKeyAction(cmd.Action) {
 		if err := cmd.ValidateKeyArguments(); err != nil {
 			return resources.Failure(400, err.Error()), false
@@ -749,13 +799,25 @@ func (m *Manager) handleCommandRequest(req *runtimev1alpha1.Request) (*runtimev1
 					}
 					revision, ok := m.pipelineConfigurationRevision(p)
 					if !ok || !slices.ContainsFunc(m.state.Snapshot.Nodes, func(node *corev1alpha1.Node) bool {
-						return node.Id == req.Id && node.Status == "ONLINE" && node.ConfigRevision >= revision
+						if node.Id != req.Id || node.Status != "ONLINE" {
+							return false
+						}
+						applied, _ := m.pipelineConfigurationApplied(node, p.Id, revision)
+						return applied
 					}) {
 						return resources.Failure(409, "采集节点尚未上线或尚未确认管道配置，请稍后重试。"), false
 					}
 					commandRevision = revision
+				case isFullSyncAction(cmd.Action) && cmd.FullSyncCompletion != "" && p.GetParameters().GetServerId() == 0:
+					err = errors.New("bounded full sync requires a binlog server id")
 				case isFullSyncAction(cmd.Action):
 					commandRevision, err = m.ensureFullSyncReady(p)
+					if err == nil && cmd.FullSyncCompletion == runtimev1alpha1.FullSyncStartIncremental {
+						_, err = m.fullSyncAutoStartChannel(p)
+					}
+					if err == nil {
+						cmd.SnapshotResume = m.snapshotResumeEnabled(p, commandRevision)
+					}
 				case isKeyAction(cmd.Action):
 					commandRevision, err = m.ensureKeyCommandReady(p, cmd.Action)
 				}

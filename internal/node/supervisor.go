@@ -3,15 +3,11 @@ package node
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"time"
-
-	"google.golang.org/protobuf/proto"
 
 	"xdts.io/mysql/internal/store"
 	"xdts.io/mysql/internal/transport"
@@ -19,25 +15,45 @@ import (
 	runtimev1alpha1 "xdts.io/mysql/proto/runtime/v1alpha1"
 )
 
-type pipelineModule struct {
-	owner  *runtimeOwner
-	config *runtimev1alpha1.PipelineConfig
-}
 type applyRequest struct {
 	config *runtimev1alpha1.RuntimeConfig
-	done   chan error
+	done   chan configurationProgress
 }
 
-type reconcileResult struct {
-	removed []string
-	// drained are retired pipelines whose reports have all been handed to the
-	// reporter, and undrained those for which that is still to be done.
-	drained   []string
-	undrained []string
-	err       error
+type pipelineConfigurationProgress struct {
+	revision uint64
+	phase    string
+	message  string
+	batch    string
+	workers  int
 }
+
+type configurationProgress struct {
+	revision    uint64
+	pipelines   map[string]pipelineConfigurationProgress
+	complete    bool
+	workerCount int
+}
+
+type pipelineReconciliation struct {
+	id       string
+	revision uint64
+	owner    *runtimeOwner
+	progress pipelineConfigurationProgress
+	drained  bool
+	err      error
+}
+
+type pipelineReconciliationState struct {
+	busy     bool
+	assigned bool
+	progress pipelineConfigurationProgress
+	retry    retryPolicy
+}
+
 type supervisor struct {
 	requests    chan applyRequest
+	results     chan pipelineReconciliation
 	done        chan struct{}
 	bootstrap   *corev1alpha1.NodeBootstrap
 	storage     store.Interface
@@ -45,34 +61,34 @@ type supervisor struct {
 	reports     *reporter
 	metricEpoch string
 	index       pipelineIndex
-	// Only the supervisor mutates entries. Routing must remain available
-	// while reconcile waits for in-flight batches to commit.
-	mu       sync.RWMutex
-	entries  map[string]pipelineModule
-	lifetime context.Context
-	desired  *runtimev1alpha1.RuntimeConfig
+	indexDirty  bool
+	// The supervisor owns membership. Routing reads the entry without waiting
+	// for reconciliation of this or any other pipeline.
+	mu      sync.RWMutex
+	entries map[string]*runtimeOwner
+	states  map[string]*pipelineReconciliationState
+	desired *runtimev1alpha1.RuntimeConfig
 	// All pipelines share one slot for consistency checks.
 	verifySlot *verifySlot
-	// retiring are the pipelines a reconcile has removed whose reports are not yet
-	// handed over. Until they are, the revision that removed them is not applied:
-	// that revision's acknowledgement is what lets the manager delete the node.
-	retiring map[string]bool
-	// undrained is set when some retired pipeline still has reports to hand over.
-	undrained bool
-	// retry paces the retries the supervisor starts by itself.
-	retry retryPolicy
 }
+
+const (
+	pipelineApplying = "APPLYING"
+	pipelineDraining = "DRAINING"
+	pipelineBlocked  = "BLOCKED"
+	pipelineApplied  = "APPLIED"
+)
 
 func (s *supervisor) run(ctx context.Context) {
 	defer close(s.done)
-	s.lifetime = ctx
+	var reconciling sync.WaitGroup
 	defer func() {
-		// Every child shares ctx. Stop all of them before joining any one.
-		for _, entry := range s.entries {
-			entry.owner.requestStop()
+		for _, owner := range s.entries {
+			owner.requestStop()
 		}
-		for _, entry := range s.entries {
-			<-entry.owner.ownerDone
+		reconciling.Wait()
+		for _, owner := range s.entries {
+			<-owner.ownerDone
 		}
 	}()
 	tick := time.NewTicker(time.Second)
@@ -82,255 +98,252 @@ func (s *supervisor) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case request := <-s.requests:
-			s.desired = request.config
-			request.done <- s.reconcileCurrent()
+			if request.config != nil && (s.desired == nil || request.config.Revision >= s.desired.Revision) {
+				s.desired = request.config
+				s.reconcile(ctx, &reconciling)
+			}
+			request.done <- s.progress()
+		case result := <-s.results:
+			s.finishReconcile(ctx, result)
+			// A newer configuration may have arrived during this work. Give
+			// this pipeline the latest plan without waiting for a later tick.
+			if s.desired != nil && result.revision != s.desired.Revision {
+				s.reconcile(ctx, &reconciling)
+			}
 		case <-tick.C:
-			s.checkHealth()
+			s.reconcile(ctx, &reconciling)
 		}
 	}
 }
 
-func (s *supervisor) apply(ctx context.Context, cfg *runtimev1alpha1.RuntimeConfig) error {
-	request := applyRequest{config: cfg.DeepCopy(), done: make(chan error, 1)}
+func (s *supervisor) apply(ctx context.Context, cfg *runtimev1alpha1.RuntimeConfig) (configurationProgress, error) {
+	request := applyRequest{config: cfg, done: make(chan configurationProgress, 1)}
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return configurationProgress{}, ctx.Err()
 	case <-s.done:
-		return transport.ErrClosed
+		return configurationProgress{}, transport.ErrClosed
 	case s.requests <- request:
 	}
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return configurationProgress{}, ctx.Err()
 	case <-s.done:
-		return transport.ErrClosed
-	case err := <-request.done:
-		return err
+		return configurationProgress{}, transport.ErrClosed
+	case result := <-request.done:
+		return result, nil
 	}
 }
 
 func (s *supervisor) route(ctx context.Context, envelope *runtimev1alpha1.Envelope) error {
 	s.mu.RLock()
-	entry, ok := s.entries[envelope.PipelineId]
+	owner := s.entries[envelope.PipelineId]
 	s.mu.RUnlock()
-	if !ok {
+	if owner == nil {
 		return transport.ErrUnroutable
 	}
-	return entry.owner.submit(ctx, requestMessage{kind: "message", envelope: envelope}).err
+	return owner.submit(ctx, requestMessage{kind: "message", envelope: envelope}).err
 }
 
-func (s *supervisor) workerCount(ctx context.Context) int {
-	s.mu.RLock()
-	entries := maps.Clone(s.entries)
-	s.mu.RUnlock()
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	total := 0
-	for _, entry := range entries {
-		if ctx.Err() != nil {
-			break
-		}
-		total += entry.owner.submit(ctx, requestMessage{kind: "module-state"}).workers
+func (s *supervisor) reconcile(ctx context.Context, work *sync.WaitGroup) {
+	if s.desired == nil {
+		return
 	}
-	return total
-}
-
-func (s *supervisor) register(id string, entry pipelineModule) error {
-	s.mu.Lock()
-	s.entries[id] = entry
-	s.mu.Unlock()
-	delete(s.retiring, id)
-	if !slices.Contains(s.index.IDs, id) {
-		s.index.IDs = append(s.index.IDs, id)
+	if err := s.saveIndex(); err != nil {
+		slog.Warn("pipeline index could not be saved", slog.Any("error", err))
 	}
-	return s.storage.Save("node/supervisor/index", s.index)
-}
-
-// Reconciliation belongs to the supervisor even if the caller stops waiting.
-func (s *supervisor) reconcileCurrent() error {
-	ctx, cancel := context.WithTimeout(s.lifetime, 2*time.Minute)
-	defer cancel()
-	result := s.reconcile(ctx, s.desired, maps.Clone(s.entries), slices.Clone(s.index.IDs))
-	s.mu.Lock()
-	for _, id := range result.removed {
-		delete(s.entries, id)
-		s.retiring[id] = true
+	desired := make(map[string]*runtimev1alpha1.PipelineConfig, len(s.desired.Pipelines))
+	for _, pc := range s.desired.Pipelines {
+		desired[pc.Pipeline.Id] = pc
 	}
-	s.mu.Unlock()
-	for _, id := range result.drained {
-		delete(s.retiring, id)
-		s.index.IDs = slices.DeleteFunc(s.index.IDs, func(known string) bool { return known == id })
+	for id := range s.states {
+		if desired[id] == nil {
+			desired[id] = nil
+		}
 	}
-	s.undrained = len(result.undrained) > 0
-	return errors.Join(result.err, s.storage.Save("node/supervisor/index", s.index))
-}
-
-// reconcile brings the pipeline modules to cfg. It hands the revision to every
-// pipeline first and only then waits for them, all at once: a pipeline that takes
-// long to apply it - one that is stopping with batches it cannot yet commit to an
-// unreachable target - must not hold back the pipelines behind it from even
-// receiving the revision, nor the retirement of the pipelines the revision removes.
-func (s *supervisor) reconcile(ctx context.Context, cfg *runtimev1alpha1.RuntimeConfig, entries map[string]pipelineModule, ids []string) *reconcileResult {
-	result := &reconcileResult{}
-	desired := make(map[string]bool)
-	var applying []pipelineApply
-	for _, pc := range cfg.Pipelines {
-		id := pc.Pipeline.Id
-		desired[id] = true
-		if ctx.Err() != nil {
-			result.err = errors.Join(result.err, ctx.Err())
-			break
+	now := time.Now()
+	for id, pc := range desired {
+		state := s.states[id]
+		if state == nil {
+			state = &pipelineReconciliationState{}
+			s.states[id] = state
 		}
-		entry, exists := entries[id]
-		if exists {
-			select {
-			case <-entry.owner.executionContext.Done():
-				if err := entry.owner.stop(ctx); err != nil {
-					result.err = errors.Join(result.err, err)
-					continue
-				}
-				exists = false
-			default:
-			}
+		owner := s.entries[id]
+		if pc != nil {
+			state.assigned = true
 		}
-		next := pipelineConfiguration(cfg, id)
-		if !exists {
-			scoped, err := pipelineStore(s.storage, id)
-			if err != nil {
-				result.err = errors.Join(result.err, err)
-				continue
-			}
-			owner, err := newRuntimeOwner(s.bootstrap, scoped, s.bus)
-			if err != nil {
-				result.err = errors.Join(result.err, err)
-				continue
-			}
-			owner.pipelineID = id
-			owner.verifySlot = s.verifySlot
-			owner.bindReporter(s.reports)
-			if owner.state.MetricEpoch != s.metricEpoch {
-				if len(owner.state.MetricStreams) != 0 || len(owner.state.MetricReservations) != 0 {
-					result.err = errors.Join(result.err, errors.New("pipeline metric epoch differs from node epoch"))
-					continue
-				}
-				owner.state.MetricEpoch = s.metricEpoch
-			}
-			if err := owner.installConfiguration(next); err != nil {
-				result.err = errors.Join(result.err, err)
-				continue
-			}
-			owner.transition, err = owner.configurationEnvelope(ctx, next)
-			if err != nil {
-				result.err = errors.Join(result.err, err)
-				continue
-			}
-			owner.start(s.lifetime)
-			entry = pipelineModule{owner: owner, config: pc.DeepCopy()}
-		} else {
-			kind := "message"
-			envelope, err := entry.owner.configurationEnvelope(ctx, next)
-			if err != nil {
-				result.err = errors.Join(result.err, err)
-				continue
-			}
-			if proto.Equal(entry.config, pc) {
-				kind = "revision"
-			}
-			if response := entry.owner.submit(ctx, requestMessage{kind: kind, envelope: envelope}); response.err != nil {
-				result.err = errors.Join(result.err, response.err)
-				continue
-			}
-			entry.config = pc.DeepCopy()
-		}
-		if err := s.register(id, entry); err != nil {
-			result.err = errors.Join(result.err, err)
+		if state.busy || !state.retry.due(now) && state.progress.revision == s.desired.Revision {
 			continue
 		}
-		applying = append(applying, pipelineApply{id: id, owner: entry.owner})
-	}
-	joinApplied := s.waitAll(ctx, applying, cfg.Revision)
-	if err := ctx.Err(); err != nil {
-		// The round is over before anything was retired: the revision is not applied.
-		if result.err == nil {
-			result.err = err
-		}
-	} else {
-		for id, entry := range entries {
-			if desired[id] {
-				continue
-			}
-			if err := entry.owner.stop(ctx); err != nil {
-				result.err = errors.Join(result.err, err)
-				continue
-			}
-			result.removed = append(result.removed, id)
-		}
-		s.drainRetired(ctx, result, desired, entries, ids, s.retiring)
-	}
-	result.err = errors.Join(result.err, joinApplied())
-	return result
-}
-
-// pipelineApply is a pipeline module that has been handed a revision.
-type pipelineApply struct {
-	id    string
-	owner *runtimeOwner
-}
-
-// waitAll waits for every module to apply revision, each in its own goroutine, and
-// returns the function that joins them and reports what they found.
-func (s *supervisor) waitAll(ctx context.Context, applying []pipelineApply, revision uint64) (join func() error) {
-	failures := make([]error, len(applying))
-	var group sync.WaitGroup
-	for i, apply := range applying {
-		group.Go(func() {
-			if err := apply.owner.waitPipelineApplied(ctx, revision); err != nil {
-				failures[i] = fmt.Errorf("pipeline %s: %w", apply.id, err)
+		state.busy = true
+		cfg := s.desired
+		work.Go(func() {
+			bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			result := s.reconcilePipeline(bounded, id, cfg, pc, owner)
+			select {
+			case s.results <- result:
+			case <-ctx.Done():
 			}
 		})
 	}
-	return func() error {
-		group.Wait()
-		return errors.Join(failures...)
+}
+
+func (s *supervisor) reconcilePipeline(ctx context.Context, id string, cfg *runtimev1alpha1.RuntimeConfig, pc *runtimev1alpha1.PipelineConfig, owner *runtimeOwner) (result pipelineReconciliation) {
+	result.id, result.revision, result.owner = id, cfg.Revision, owner
+	if pc == nil {
+		if owner != nil {
+			if result.err = owner.stop(ctx); result.err != nil {
+				return
+			}
+			result.owner = nil
+		}
+		result.err = s.drainRetiredReports(ctx, id)
+		result.drained = result.err == nil
+		return
+	}
+	if owner != nil && owner.executionContext.Err() != nil {
+		if result.err = owner.stop(ctx); result.err != nil {
+			return
+		}
+		owner, result.owner = nil, nil
+	}
+	if owner == nil {
+		result.owner, result.err = s.openPipelineOwner(ctx, cfg, id)
+		return
+	}
+
+	state := owner.submit(ctx, requestMessage{kind: "module-state"})
+	// Even a failed startup may need a new configuration to recover. Ask
+	// about the actual version held by the owner before sending an update.
+	if state.configuration.revision != cfg.Revision && ctx.Err() == nil {
+		envelope, err := owner.configurationEnvelope(ctx, pipelineConfiguration(cfg, id))
+		if err != nil {
+			result.err = err
+			return
+		}
+		if response := owner.submit(ctx, requestMessage{kind: "pipeline-configuration", envelope: envelope}); response.err != nil {
+			result.err = response.err
+			return
+		}
+		state = owner.submit(ctx, requestMessage{kind: "module-state"})
+	}
+	result.progress, result.err = state.configuration, state.err
+	return
+}
+
+func (s *supervisor) openPipelineOwner(ctx context.Context, cfg *runtimev1alpha1.RuntimeConfig, id string) (*runtimeOwner, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	scoped, err := pipelineStore(s.storage, id)
+	if err != nil {
+		return nil, err
+	}
+	owner, err := newRuntimeOwner(s.bootstrap, scoped, s.bus)
+	if err != nil {
+		return nil, err
+	}
+	owner.pipelineID = id
+	owner.verifySlot = s.verifySlot
+	owner.bindReporter(s.reports)
+	if owner.state.MetricEpoch != s.metricEpoch {
+		if len(owner.state.MetricStreams) != 0 || len(owner.state.MetricReservations) != 0 {
+			return nil, errors.New("pipeline metric epoch differs from node epoch")
+		}
+		owner.state.MetricEpoch = s.metricEpoch
+	}
+	next := pipelineConfiguration(cfg, id)
+	if err := owner.installConfiguration(next); err != nil {
+		return nil, err
+	}
+	owner.transition, err = owner.configurationEnvelope(ctx, next)
+	if err != nil {
+		return nil, err
+	}
+	return owner, nil
+}
+
+func (s *supervisor) finishReconcile(ctx context.Context, result pipelineReconciliation) {
+	id := result.id
+	state := s.states[id]
+	state.busy = false
+	if result.owner != nil && result.owner.executionContext == nil {
+		if !slices.Contains(s.index.IDs, id) {
+			s.index.IDs = append(s.index.IDs, id)
+			s.indexDirty = true
+		}
+		// Opening a store may take long enough for a removal to supersede
+		// it. The store still belongs to retirement, but no workers start.
+		inDesired := slices.ContainsFunc(s.desired.Pipelines, func(pc *runtimev1alpha1.PipelineConfig) bool { return pc.Pipeline.Id == id })
+		if !inDesired {
+			result.owner = nil
+		} else if err := s.saveIndex(); err != nil {
+			result.err = err
+			result.owner = nil
+		} else {
+			result.owner.start(ctx)
+		}
+	}
+	if result.owner != nil {
+		s.mu.Lock()
+		s.entries[id] = result.owner
+		s.mu.Unlock()
+	} else if s.entries[id] != nil {
+		s.mu.Lock()
+		delete(s.entries, id)
+		s.mu.Unlock()
+	}
+	if result.drained {
+		delete(s.states, id)
+		s.index.IDs = slices.DeleteFunc(s.index.IDs, func(known string) bool { return known == id })
+		s.indexDirty = true
+	}
+	if result.err != nil {
+		slog.Warn("pipeline reconciliation deferred", slog.String("pipeline_id", id), slog.Any("error", result.err))
+		state.retry.schedule(time.Now())
+		state.progress = pipelineConfigurationProgress{revision: result.revision, phase: pipelineBlocked, message: "Pipeline configuration could not be applied"}
+	} else {
+		state.retry.settle(time.Now())
+		state.progress = result.progress
 	}
 }
 
-// drainRetired hands the reports of the retired pipelines to the reporter. A
-// pipeline that this reconcile removed, or that an earlier reconcile removed and
-// could not finish with, belongs to the revision being applied: that revision
-// is not applied until its reports are handed over, so a failure fails the
-// reconcile and is retried. A pipeline retired long ago has nothing to do with the
-// revision: its failure is logged, and retried, without holding the revision back.
-func (s *supervisor) drainRetired(ctx context.Context, result *reconcileResult, desired map[string]bool, entries map[string]pipelineModule, ids []string, retiring map[string]bool) {
-	for _, id := range ids {
-		if desired[id] {
-			continue
-		}
-		if _, exists := entries[id]; exists && !slices.Contains(result.removed, id) {
-			continue
-		}
-		err := s.drainRetiredReports(ctx, id)
-		if err == nil {
-			result.drained = append(result.drained, id)
-			continue
-		}
-		result.undrained = append(result.undrained, id)
-		switch {
-		case retiring[id] || slices.Contains(result.removed, id):
-			result.err = errors.Join(result.err, fmt.Errorf("retired pipeline %s: %w", id, err))
-		case ctx.Err() == nil:
-			slog.Warn("retired pipeline reports not handed over", slog.String("pipeline_id", id), slog.Any("error", err))
-		}
+func (s *supervisor) saveIndex() error {
+	if !s.indexDirty {
+		return nil
 	}
+	if err := s.storage.Save("node/supervisor/index", s.index); err != nil {
+		return err
+	}
+	s.indexDirty = false
+	return nil
 }
 
-// The wait for a module to apply a revision polls it, at first often and then less
-// often: a module that needs long - the common case when it has batches to drain -
-// is not asked a hundred times in the first few seconds, per module.
-const (
-	appliedPollMin = 20 * time.Millisecond
-	appliedPollMax = 500 * time.Millisecond
-)
+func (s *supervisor) progress() configurationProgress {
+	if s.desired == nil {
+		return configurationProgress{}
+	}
+	result := configurationProgress{revision: s.desired.Revision, pipelines: make(map[string]pipelineConfigurationProgress, len(s.desired.Pipelines)), complete: !s.indexDirty}
+	for _, pc := range s.desired.Pipelines {
+		id := pc.Pipeline.Id
+		step := pipelineConfigurationProgress{revision: s.desired.Revision, phase: pipelineApplying}
+		if state := s.states[id]; state != nil {
+			result.workerCount += state.progress.workers
+			if state.progress.revision == s.desired.Revision && state.progress.phase != "" {
+				step = state.progress
+			}
+		}
+		result.pipelines[id] = step
+		result.complete = result.complete && step.phase == pipelineApplied
+	}
+	for id, state := range s.states {
+		if _, active := result.pipelines[id]; !active && state.assigned {
+			result.complete = false
+		}
+	}
+	return result
+}
 
 func (s *supervisor) drainRetiredReports(ctx context.Context, id string) error {
 	scoped, err := pipelineStore(s.storage, id)
@@ -356,64 +369,6 @@ func (s *supervisor) drainRetiredReports(ctx context.Context, id string) error {
 	return nil
 }
 
-// checkHealth starts a reconcile of its own when a module has stopped, or when
-// reports of retired pipelines are still to be handed over.
-func (s *supervisor) checkHealth() {
-	if s.desired == nil {
-		return
-	}
-	switch action, pipeline, attempt := s.healthStep(time.Now()); action {
-	case healthIdle:
-		return
-	case healthRestart:
-		slog.Warn("pipeline module restarting", slog.String("pipeline_id", pipeline), slog.Int("attempt", attempt))
-	case healthDrain:
-		slog.Warn("retired pipeline reports retrying", slog.Int("attempt", attempt))
-	}
-	if err := s.reconcileCurrent(); err != nil {
-		slog.Warn("pipeline reconciliation failed", slog.Any("error", err))
-	}
-}
-
-// healthAction identifies the next supervisor action after a health check.
-type healthAction int
-
-const (
-	healthIdle    healthAction = iota
-	healthRestart              // a module has stopped
-	healthDrain                // reports of retired pipelines are still to be handed over
-)
-
-// healthStep decides what the supervisor starts by itself, and records the attempt.
-// Such retries are paced by s.retry: a module that fails again and again is not
-// rebuilt, with all its stored state read and checked, every second.
-func (s *supervisor) healthStep(now time.Time) (action healthAction, pipeline string, attempt int) {
-	stopped, found := s.stoppedModule()
-	switch {
-	case !found && !s.undrained:
-		s.retry.settle(now)
-		return healthIdle, "", 0
-	case !s.retry.due(now):
-		return healthIdle, "", 0
-	case found:
-		return healthRestart, stopped, s.retry.start(now)
-	default:
-		return healthDrain, "", s.retry.start(now)
-	}
-}
-
-// stoppedModule names a pipeline module whose owner has exited.
-func (s *supervisor) stoppedModule() (string, bool) {
-	for id, entry := range s.entries {
-		select {
-		case <-entry.owner.ownerDone:
-			return id, true
-		default:
-		}
-	}
-	return "", false
-}
-
 // retryPolicy paces the retries of one owner: each attempt makes the next wait
 // twice as long, from a second to a minute. A run of attempts is over once nothing
 // has needed a retry for a minute, and the next failure starts again at a second.
@@ -431,12 +386,11 @@ const (
 // due reports whether an attempt may start now.
 func (p *retryPolicy) due(now time.Time) bool { return !now.Before(p.next) }
 
-// start records an attempt and returns its number, from 1.
-func (p *retryPolicy) start(now time.Time) int {
+// schedule records a failed attempt and sets its next retry time.
+func (p *retryPolicy) schedule(now time.Time) {
 	p.attempts++
 	p.last = now
 	p.next = now.Add(min(time.Second<<min(p.attempts-1, 6), retryDelayMax))
-	return p.attempts
 }
 
 // settle is called when nothing needs a retry.
@@ -446,51 +400,19 @@ func (p *retryPolicy) settle(now time.Time) {
 	}
 }
 
-func (owner *runtimeOwner) waitPipelineApplied(ctx context.Context, revision uint64) error {
-	return pollApplied(ctx, func(ctx context.Context) (bool, error) {
-		result := owner.submit(ctx, requestMessage{kind: "module-state"})
-		if result.err != nil {
-			return false, result.err
-		}
-		return result.revision == revision && result.applied, nil
-	})
-}
-
 func newSupervisor(cfg *corev1alpha1.NodeBootstrap, storage store.Interface, bus transport.Bus, reports *reporter, epoch string, known []string) (*supervisor, error) {
-	s := &supervisor{requests: make(chan applyRequest), done: make(chan struct{}), bootstrap: cfg.DeepCopy(), storage: storage, bus: bus, reports: reports, metricEpoch: epoch, entries: make(map[string]pipelineModule), retiring: make(map[string]bool), verifySlot: new(verifySlot)}
+	s := &supervisor{requests: make(chan applyRequest), results: make(chan pipelineReconciliation), done: make(chan struct{}), bootstrap: cfg.DeepCopy(), storage: storage, bus: bus, reports: reports, metricEpoch: epoch, entries: make(map[string]*runtimeOwner), states: make(map[string]*pipelineReconciliationState), verifySlot: new(verifySlot)}
 	if _, err := storage.Load("node/supervisor/index", &s.index); err != nil {
 		return nil, err
 	}
+	// A durably indexed pipeline may have been removed while this
+	// node was stopping. Finish handing off its reports before the legacy
+	// node-wide ACK. History-only IDs are retried in the background.
 	for _, id := range known {
-		if !slices.Contains(s.index.IDs, id) {
-			s.index.IDs = append(s.index.IDs, id)
-		}
+		s.states[id] = &pipelineReconciliationState{}
+	}
+	for _, id := range s.index.IDs {
+		s.states[id] = &pipelineReconciliationState{assigned: true}
 	}
 	return s, nil
 }
-
-// pollApplied asks check until it reports true, with a pause that doubles from
-// appliedPollMin to appliedPollMax.
-func pollApplied(ctx context.Context, check func(context.Context) (bool, error)) error {
-	delay := appliedPollMin
-	for {
-		done, err := check(ctx)
-		if err != nil {
-			return err
-		}
-		if done {
-			return nil
-		}
-		pause := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			pause.Stop()
-			return ctx.Err()
-		case <-pause.C:
-		}
-		delay = nextPollDelay(delay)
-	}
-}
-
-// nextPollDelay is the pause after one that was delay: twice as long, up to appliedPollMax.
-func nextPollDelay(delay time.Duration) time.Duration { return min(delay*2, appliedPollMax) }

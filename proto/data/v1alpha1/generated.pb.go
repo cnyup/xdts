@@ -216,25 +216,29 @@ func (x *RowEvent) GetCommittedAt() *timestamppb.Timestamp {
 }
 
 type DataBatch struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	PipelineId    string                 `protobuf:"bytes,2,opt,name=pipeline_id,json=pipelineId,proto3" json:"pipeline_id,omitempty"`
-	Revision      uint64                 `protobuf:"varint,3,opt,name=revision,proto3" json:"revision,omitempty"`
-	Origin        string                 `protobuf:"bytes,4,opt,name=origin,proto3" json:"origin,omitempty"`
-	Events        []*RowEvent            `protobuf:"bytes,5,rep,name=events,proto3" json:"events,omitempty"`
-	Files         []*FileEvent           `protobuf:"bytes,6,rep,name=files,proto3" json:"files,omitempty"`
-	Position      *v1alpha11.Position    `protobuf:"bytes,7,opt,name=position,proto3" json:"position,omitempty"`
-	At            *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=at,proto3" json:"at,omitempty"`
-	Stage         string                 `protobuf:"bytes,9,opt,name=stage,proto3" json:"stage,omitempty"`
-	Epoch         uint64                 `protobuf:"varint,10,opt,name=epoch,proto3" json:"epoch,omitempty"`
-	Generation    uint64                 `protobuf:"varint,11,opt,name=generation,proto3" json:"generation,omitempty"`
-	Leadership    string                 `protobuf:"bytes,12,opt,name=leadership,proto3" json:"leadership,omitempty"`
-	Skipped       int64                  `protobuf:"varint,13,opt,name=skipped,proto3" json:"skipped,omitempty"`
-	Windowed      bool                   `protobuf:"varint,14,opt,name=windowed,proto3" json:"windowed,omitempty"`
-	FullSyncId    string                 `protobuf:"bytes,15,opt,name=full_sync_id,json=fullSyncId,proto3" json:"full_sync_id,omitempty"`
-	EnqueuedAt    *timestamppb.Timestamp `protobuf:"bytes,16,opt,name=enqueued_at,json=enqueuedAt,proto3" json:"enqueued_at,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Id         string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	PipelineId string                 `protobuf:"bytes,2,opt,name=pipeline_id,json=pipelineId,proto3" json:"pipeline_id,omitempty"`
+	Revision   uint64                 `protobuf:"varint,3,opt,name=revision,proto3" json:"revision,omitempty"`
+	Origin     string                 `protobuf:"bytes,4,opt,name=origin,proto3" json:"origin,omitempty"`
+	Events     []*RowEvent            `protobuf:"bytes,5,rep,name=events,proto3" json:"events,omitempty"`
+	Files      []*FileEvent           `protobuf:"bytes,6,rep,name=files,proto3" json:"files,omitempty"`
+	Position   *v1alpha11.Position    `protobuf:"bytes,7,opt,name=position,proto3" json:"position,omitempty"`
+	At         *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=at,proto3" json:"at,omitempty"`
+	Stage      string                 `protobuf:"bytes,9,opt,name=stage,proto3" json:"stage,omitempty"`
+	Epoch      uint64                 `protobuf:"varint,10,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	Generation uint64                 `protobuf:"varint,11,opt,name=generation,proto3" json:"generation,omitempty"`
+	Leadership string                 `protobuf:"bytes,12,opt,name=leadership,proto3" json:"leadership,omitempty"`
+	Skipped    int64                  `protobuf:"varint,13,opt,name=skipped,proto3" json:"skipped,omitempty"`
+	Windowed   bool                   `protobuf:"varint,14,opt,name=windowed,proto3" json:"windowed,omitempty"`
+	FullSyncId string                 `protobuf:"bytes,15,opt,name=full_sync_id,json=fullSyncId,proto3" json:"full_sync_id,omitempty"`
+	EnqueuedAt *timestamppb.Timestamp `protobuf:"bytes,16,opt,name=enqueued_at,json=enqueuedAt,proto3" json:"enqueued_at,omitempty"`
+	// A nonzero sequence selects target-ordered SETL for this fenced run.
+	WindowSequence uint64 `protobuf:"varint,17,opt,name=window_sequence,json=windowSequence,proto3" json:"window_sequence,omitempty"`
+	// Receipt retention generation of an immutable segmented snapshot batch.
+	SnapshotGeneration uint64 `protobuf:"varint,18,opt,name=snapshot_generation,json=snapshotGeneration,proto3" json:"snapshot_generation,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *DataBatch) Reset() {
@@ -377,6 +381,20 @@ func (x *DataBatch) GetEnqueuedAt() *timestamppb.Timestamp {
 		return x.EnqueuedAt
 	}
 	return nil
+}
+
+func (x *DataBatch) GetWindowSequence() uint64 {
+	if x != nil {
+		return x.WindowSequence
+	}
+	return 0
+}
+
+func (x *DataBatch) GetSnapshotGeneration() uint64 {
+	if x != nil {
+		return x.SnapshotGeneration
+	}
+	return 0
 }
 
 type FileEvent struct {
@@ -523,7 +541,7 @@ const file_proto_data_v1alpha1_generated_proto_rawDesc = "" +
 	"\n" +
 	"AfterEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12B\n" +
-	"\x05value\x18\x02 \x01(\v2,.xdts.io.mysql.proto.value.v1alpha1.SQLValueR\x05value:\x028\x01\"\xef\x04\n" +
+	"\x05value\x18\x02 \x01(\v2,.xdts.io.mysql.proto.value.v1alpha1.SQLValueR\x05value:\x028\x01\"\xc9\x05\n" +
 	"\tDataBatch\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1f\n" +
 	"\vpipeline_id\x18\x02 \x01(\tR\n" +
@@ -548,7 +566,9 @@ const file_proto_data_v1alpha1_generated_proto_rawDesc = "" +
 	"\ffull_sync_id\x18\x0f \x01(\tR\n" +
 	"fullSyncId\x12;\n" +
 	"\venqueued_at\x18\x10 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"enqueuedAt\"\xf9\x01\n" +
+	"enqueuedAt\x12'\n" +
+	"\x0fwindow_sequence\x18\x11 \x01(\x04R\x0ewindowSequence\x12/\n" +
+	"\x13snapshot_generation\x18\x12 \x01(\x04R\x12snapshotGeneration\"\xf9\x01\n" +
 	"\tFileEvent\x12\x17\n" +
 	"\apair_id\x18\x01 \x01(\tR\x06pairId\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x12\n" +

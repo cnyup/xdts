@@ -116,7 +116,7 @@ func (m *Manager) verifyNode(pipeline *corev1alpha1.Pipeline, stage string, revi
 	var busy, unsupported bool
 	for _, id := range verifyNodes(pipeline, stage) {
 		index := slices.IndexFunc(m.state.Snapshot.Nodes, func(node *corev1alpha1.Node) bool { return node.Id == id })
-		if index < 0 || !m.nodeFitsVerify(m.state.Snapshot.Nodes[index], revision, now) {
+		if index < 0 || !m.nodeFitsVerify(m.state.Snapshot.Nodes[index], pipeline.Id, revision, now) {
 			continue
 		}
 		switch node := m.state.Snapshot.Nodes[index]; {
@@ -140,9 +140,10 @@ func (m *Manager) verifyNode(pipeline *corev1alpha1.Pipeline, stage string, revi
 }
 
 // nodeFitsVerify checks availability, heartbeat freshness and the applied revision.
-func (m *Manager) nodeFitsVerify(node *corev1alpha1.Node, revision uint64, now time.Time) bool {
+func (m *Manager) nodeFitsVerify(node *corev1alpha1.Node, pipelineID string, revision uint64, now time.Time) bool {
 	seen := metav1.Time(node.LastSeen)
-	return node.Enabled && node.Status == "ONLINE" && !seen.After(now.Add(time.Minute)) && now.Sub(seen) <= m.config.HeartbeatTimeoutDuration() && node.ConfigRevision >= revision
+	applied, _ := m.pipelineConfigurationApplied(node, pipelineID, revision)
+	return node.Enabled && node.Status == "ONLINE" && !seen.After(now.Add(time.Minute)) && now.Sub(seen) <= m.config.HeartbeatTimeoutDuration() && applied
 }
 
 // issueStage queues the next stage and records the expected node, command ID and deadline.

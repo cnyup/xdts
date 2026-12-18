@@ -10,8 +10,8 @@ import (
 	"xdts.io/mysql/internal/store"
 )
 
-// Store is the node-local runtime store used for execution records which must
-// never be written into a business database. It is satisfied by store.Interface.
+// Store is the node-local store for DDL journals, legacy DML execution records
+// and runtime manifests. It is satisfied by store.Interface.
 type Store interface {
 	Load(key string, value any) (bool, error)
 	Save(key string, value any) error

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"xdts.io/mysql/internal/engine/database"
 	"xdts.io/mysql/internal/store"
 	corev1alpha1 "xdts.io/mysql/proto/core/v1alpha1"
 	datav1alpha1 "xdts.io/mysql/proto/data/v1alpha1"
@@ -48,6 +49,8 @@ type retainedBatch struct {
 	File   string `json:"file,omitempty"`
 	Offset uint32 `json:"offset,omitempty"`
 	Gtid   string `json:"gtid,omitempty"`
+	// LocalRetired avoids opening each manifest again while its MySQL keys wait for collection.
+	LocalRetired bool `json:"local_retired,omitempty"`
 }
 
 func (b retainedBatch) position() *corev1alpha1.Position {
@@ -78,12 +81,13 @@ type retentionIndex struct {
 // skip records. Identities are hashes and cannot be turned back into what they were made of, so
 // without the manifest nothing could tell, afterwards, which records belong to a batch.
 type batchManifest struct {
-	Rows []string `json:"rows,omitempty"`
-	DDL  []string `json:"ddl,omitempty"`
+	Rows   []string           `json:"rows,omitempty"`
+	DDL    []string           `json:"ddl,omitempty"`
+	Atomic []atomicReceiptRef `json:"atomic_receipts,omitempty"`
 }
 
 // add names the identities that the manifest does not name yet, and reports whether there were any.
-func (m *batchManifest) add(rows, ddl []string) bool {
+func (m *batchManifest) add(rows, ddl []string, receipts []atomicReceiptRef) bool {
 	named := make(map[string]struct{}, len(m.Rows)+len(m.DDL))
 	for _, identity := range m.Rows {
 		named[identity] = struct{}{}
@@ -104,6 +108,19 @@ func (m *batchManifest) add(rows, ddl []string) bool {
 			named[identity] = struct{}{}
 			m.DDL = append(m.DDL, identity)
 			changed = true
+		}
+	}
+	if len(receipts) > 0 {
+		registered := make(map[atomicReceiptRef]bool, len(m.Atomic)+len(receipts))
+		for _, ref := range m.Atomic {
+			registered[ref] = true
+		}
+		for _, ref := range receipts {
+			if !registered[ref] {
+				registered[ref] = true
+				m.Atomic = append(m.Atomic, ref)
+				changed = true
+			}
 		}
 	}
 	return changed
@@ -140,7 +157,7 @@ type Retention struct {
 // register names rows and ddl as records of batch, before any of them is saved. A batch that is
 // there already, which is one that comes back, gets the identities it did not have and nothing
 // else; with none to add nothing is written.
-func (r *Retention) register(pipeline string, batch retainedBatch, rows, ddl []string) error {
+func (r *Retention) register(pipeline string, batch retainedBatch, rows, ddl []string, receipts []atomicReceiptRef) error {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 	indexKey := engineRecordKey(retentionKind, pipeline, retentionIndexName)
@@ -150,19 +167,23 @@ func (r *Retention) register(pipeline string, batch retainedBatch, rows, ddl []s
 	}
 	manifestKey := engineRecordKey(manifestKind, pipeline, batch.manifestName())
 	var manifest batchManifest
-	known := slices.ContainsFunc(index.Batches, batch.same)
+	indexAt := slices.IndexFunc(index.Batches, batch.same)
+	known := indexAt >= 0
 	if known {
 		if _, err := r.records.Load(manifestKey, &manifest); err != nil {
 			return err
 		}
 	}
-	changed := manifest.add(rows, ddl)
+	changed := manifest.add(rows, ddl, receipts)
 	if known && !changed {
 		return nil
 	}
 	items := []store.Item{{Key: manifestKey, Value: manifest}}
 	if !known {
 		index.Batches = append(index.Batches, batch)
+		items = append(items, store.Item{Key: indexKey, Value: index})
+	} else if index.Batches[indexAt].LocalRetired && len(manifest.Rows)+len(manifest.DDL) > 0 {
+		index.Batches[indexAt].LocalRetired = false
 		items = append(items, store.Item{Key: indexKey, Value: index})
 	}
 	return r.atomic.Apply(items)
@@ -210,7 +231,7 @@ func (r *Retention) retire(ctx context.Context, pipeline string, epoch uint64, c
 		if deleted >= retireItems || ctx.Err() != nil {
 			break
 		}
-		if !r.passed(batch, epoch, checkpoint) {
+		if batch.LocalRetired || !r.passed(batch, epoch, checkpoint) {
 			continue
 		}
 		manifestKey := engineRecordKey(manifestKind, pipeline, batch.manifestName())
@@ -226,10 +247,22 @@ func (r *Retention) retire(ctx context.Context, pipeline string, epoch uint64, c
 			}
 			items = items[retireChunk:]
 		}
-		index.Batches = slices.DeleteFunc(slices.Clone(index.Batches), batch.same)
-		// The index of a pipeline that has nothing kept is not kept either.
-		indexItem := store.Item{Key: indexKey, Value: index, Delete: len(index.Batches) == 0}
-		items = append(items, store.Item{Key: manifestKey, Delete: true}, indexItem)
+		if len(manifest.Atomic) != 0 {
+			// The SQL collector owns the remaining references. Mark the local keys
+			// retired in the same write that keeps their SQL manifest.
+			for i := range index.Batches {
+				if batch.same(index.Batches[i]) {
+					index.Batches[i].LocalRetired = true
+					break
+				}
+			}
+			manifest.Rows, manifest.DDL = nil, nil
+			items = append(items, store.Item{Key: manifestKey, Value: manifest}, store.Item{Key: indexKey, Value: index})
+		} else {
+			index.Batches = slices.DeleteFunc(slices.Clone(index.Batches), batch.same)
+			indexItem := store.Item{Key: indexKey, Value: index, Delete: len(index.Batches) == 0}
+			items = append(items, store.Item{Key: manifestKey, Delete: true}, indexItem)
+		}
 		if err = r.atomic.Apply(items); err != nil {
 			return batches, deleted, err
 		}
@@ -260,14 +293,17 @@ type retainedRecords struct {
 // retain saves the manifest of batch, naming every record that loading groups may save, before any
 // of them is. A crash while the batch is loaded then leaves records that the manifest names, and
 // the checkpoint can pass the batch, and the records be deleted, whether or not it is ever loaded
-// again. A batch of a full sync is left out: it carries the checkpoint of the pipeline, not a
-// position of its own, and its records are needed until the sync is done.
+// again. Command batches use generation fences because their position stays fixed during the job.
 func (e *Engine) retain(batch *datav1alpha1.DataBatch, groups []weightedGroup) error {
 	e.retained = nil
-	if e.retention == nil || batch.FullSyncId != "" || len(groups) == 0 {
+	if e.retention == nil || len(groups) == 0 {
 		return nil
 	}
+	if batch.FullSyncId != "" {
+		return e.retainAtomicCommandReceipts(batch, groups)
+	}
 	var rows, ddl []string
+	var receipts []atomicReceiptRef
 	named := make(map[string]bool)
 	for _, group := range groups {
 		units, err := e.rowUnits(group.identity, group.rows)
@@ -284,11 +320,14 @@ func (e *Engine) retain(batch *datav1alpha1.DataBatch, groups []weightedGroup) e
 				ddl = append(ddl, identity)
 			} else {
 				rows = append(rows, identity)
+				if batch.Generation > 0 && database.AtomicReceiptGCEnabled(unit.source) {
+					receipts = append(receipts, atomicReceiptRef{TargetID: unit.source.Id, Schema: unit.source.Properties[database.AtomicReceiptSchemaProperty], ID: identity})
+				}
 			}
 		}
 	}
 	entry := retainedBatch{ID: batch.Id, Epoch: e.config.Pipeline.Parameters.PositionEpoch, File: batch.Position.GetFile(), Offset: batch.Position.GetOffset(), Gtid: batch.Position.GetGtid()}
-	if err := e.retention.register(e.config.Pipeline.Id, entry, rows, ddl); err != nil {
+	if err := e.retention.register(e.config.Pipeline.Id, entry, rows, ddl, receipts); err != nil {
 		return newDatabaseOperationError("load record retention failed", err)
 	}
 	e.retained = &retainedRecords{batch: entry, named: named}
@@ -312,7 +351,7 @@ func (e *Engine) retainNamed(kind, identity string) error {
 	} else {
 		rows = []string{identity}
 	}
-	if err := e.retention.register(e.config.Pipeline.Id, retained.batch, rows, ddl); err != nil {
+	if err := e.retention.register(e.config.Pipeline.Id, retained.batch, rows, ddl, nil); err != nil {
 		return newDatabaseOperationError("load record retention failed", err)
 	}
 	retained.named[identity] = true

@@ -4,7 +4,7 @@ import { byID, byTime, compareMetric, compareStatus, compareTime } from './order
 export type Role = string
 export type Access = 'read' | 'write'
 export interface AccessRole { id: string; name: string; description: string; permissions: Partial<Record<Page, Access>> }
-export interface SystemInfo { os: string; architecture: string; version: string; cpus: number; goroutines: number; uptime_seconds: number; workers: number; heap_alloc: number; heap_sys: number }
+export interface SystemInfo { os: string; architecture: string; version: string; cpus: number; goroutines: number; uptime_seconds: number; workers: number; heap_alloc: number; heap_sys: number; capabilities?: string[] }
 export interface Node { system?: SystemInfo; id: string; name: string; description: string; enabled: boolean; advertise: string; listen: string; status: string; last_seen: string; config_revision: number }
 export interface DataSource { id: string; node_id: string; name: string; host: string; port: number; database?: string; username: string; password?: string; charset: string; tls: boolean; properties?: Record<string, string>; description: string }
 export interface TableConfig { schema: string; name: string; key_columns: string[] }
@@ -18,7 +18,7 @@ export interface Position { file: string; offset: number; gtid?: string }
 export interface PipelineParameters { full_column_match?: boolean; max_write_qps?: number; max_events_per_second?: number; fullsync_mode?: string; pending_max_bytes?: number; fullsync_rows_per_second?: number; skip_select_exception?: boolean; skip_load_exception?: boolean; skip_ddl_exception?: boolean; skip_no_row?: boolean; use_table_transform?: boolean; load_batch_size?: number; position_epoch?: number; dry_run?: boolean; home?: boolean; selector_mode: 'BINLOG'; batch_size: number; parallelism: number; poll_interval_ms: number; retry_limit: number; sync_ddl: boolean; conflict_policy: 'UPSERT' | 'STRICT' | 'ERROR' | 'IGNORE' | 'OVERWRITE' | 'LUA'; server_id: number; start_position: Position }
 export interface Pipeline { id: string; channel_id: string; source_id?: string; target_id?: string; checkpoint_initialized?: boolean; mapping_ids: string[]; name: string; description: string; select_nodes: string[]; extract_nodes: string[]; load_nodes: string[]; parameters: PipelineParameters }
 export interface User { id: string; username: string; password?: string; role: Role; real_name: string; department: string; enabled: boolean }
-export interface NodeStatus { position_at?: string; node_id: string; pipeline_id: string; stage: string; status: string; message: string; position: Position; at: string; epoch?: number; generation?: number; leadership?: string }
+export interface NodeStatus { position_at?: string; node_id: string; pipeline_id: string; stage: string; status: string; message: string; position: Position; at: string; epoch?: number; generation?: number; leadership?: string; config_revision?: Revision; applied_config_revision?: Revision; desired_config_revision?: Revision; blocking_batch_id?: string }
 export interface TableMetric { pair_id: string; namespace: string; table: string; inserted: number; updated: number; deleted: number; rows: number; bytes: number }
 export interface Metric {
   has_queue_delay?: boolean
@@ -33,14 +33,15 @@ export type MetricPoint = Pick<Metric, 'node_id' | 'pipeline_id' | 'stage' | 'at
 export interface LogRecord { id: string; node_id: string; pipeline_id: string; level: string; message: string; fields?: Record<string, string>; at: string }
 export type CommandAction = 'read-position' | 'key-tables' | 'key-columns' | 'test-source' | 'full-sync' | 'cancel-full-sync' | 'sync-keys' | 'delete-keys' | 'reset-position' | 'delete-position' | 'restart' | 'list-databases' | 'list-tables' | 'list-columns'
 export interface MetadataResult { schemas?: string[]; tables?: { schema: string; name: string }[]; columns?: { name: string; data_kind: string; nullable: boolean; primary_key: boolean }[] }
-export interface FullSyncProgress { attempt?: number; stage: string; tables: number; scanned_rows: number; loaded_rows: number; total_batches: number; completed_batches: number; estimated_rows?: number }
+export type FullSyncCompletion = 'KEEP_PAUSED' | 'START_INCREMENTAL'
+export interface FullSyncProgress { attempt?: number; stage: string; tables: number; scanned_rows: number; loaded_rows: number; total_batches: number; completed_batches: number; estimated_rows?: number; replay_goal?: string; replay_read?: Position; replay_applied?: Position; blocking_batch_id?: string }
 export interface KeyTuple { values: string[] }
 // 按主键订正的两个命令：sync-keys 从源库读行写入目标，delete-keys 从目标删行。
 export const keyActions: readonly CommandAction[] = ['sync-keys', 'delete-keys']
 // holdsPipeline 判断命令运行期间管道是否归它所有：全量同步和按主键订正都是，期间不能改配置、重启或启动通道。
 export const holdsPipeline = (action: CommandAction) => action === 'full-sync' || keyActions.includes(action)
-export interface Command { schema?: string; table?: string; key_columns?: string[]; keys?: KeyTuple[]; metadata?: MetadataResult; full_sync?: FullSyncProgress; id: string; node_id: string; pipeline_id: string; source_id: string; action: CommandAction; position: Position; status: string; message: string; at: string; completed_at: string }
-export interface CommandInput { schema?: string; table?: string; key_columns?: string[]; keys?: KeyTuple[]; action: CommandAction; pipeline_id: string; source_id: string; position?: Position }
+export interface Command { schema?: string; table?: string; key_columns?: string[]; keys?: KeyTuple[]; metadata?: MetadataResult; full_sync?: FullSyncProgress; full_sync_completion?: FullSyncCompletion; id: string; node_id: string; pipeline_id: string; source_id: string; action: CommandAction; position: Position; status: string; message: string; at: string; completed_at: string }
+export interface CommandInput { schema?: string; table?: string; key_columns?: string[]; keys?: KeyTuple[]; full_sync_completion?: FullSyncCompletion; action: CommandAction; pipeline_id: string; source_id: string; position?: Position }
 export interface AuditRecord { id: string; user_id: string; action: string; resource: string; at: string }
 // 告警规则、通知接收人与告警事件的 JSON 是 proto JSON：零值可能省略，所以可为零值的字段都是可选的。
 export interface AlarmRule { id: string; pipeline_id: string; name: string; monitor_name: string; threshold?: number; interval_seconds?: number; enabled?: boolean; receiver?: string; auto_recovery?: boolean; description?: string; match?: string; periods?: string; recovery_threshold?: number; recovery_limit?: number }

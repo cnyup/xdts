@@ -1,12 +1,15 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
 	"slices"
+	"sync"
 	"time"
 
+	"xdts.io/mysql/internal/node/journal"
 	"xdts.io/mysql/internal/transport"
 	metav1 "xdts.io/mysql/proto/meta/v1"
 	runtimev1alpha1 "xdts.io/mysql/proto/runtime/v1alpha1"
@@ -15,14 +18,15 @@ import (
 // nodeControl runs exclusively in its runtimeOwner event loop. It owns the
 // node-wide desired configuration; pipeline modules own all execution state.
 type nodeControl struct {
-	owner           *runtimeOwner
-	supervisor      *supervisor
-	reports         *reporter
-	applying        bool
-	appliedRevision uint64
-	needsApply      bool
-	lastFailure     time.Time
-	statsInFlight   bool
+	owner          *runtimeOwner
+	supervisor     *supervisor
+	reports        *reporter
+	applying       bool
+	nextApply      bool
+	lastFailure    time.Time
+	reportRevision uint64
+	reportID       string
+	reported       map[string]pipelineConfigurationProgress
 }
 
 func (c *nodeControl) start(ctx context.Context) error {
@@ -45,19 +49,8 @@ func (c *nodeControl) tick(ctx context.Context) {
 	for _, job := range n.state.Outbox {
 		n.enqueue(job)
 	}
-	if !c.statsInFlight {
-		c.statsInFlight = true
-		n.wg.Go(func() {
-			bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
-			defer cancel()
-			response := requestMessage{kind: "supervisor-statistics", workerCount: c.supervisor.workerCount(bounded)}
-			n.submit(ctx, response)
-		})
-	}
 	n.reportHeartbeat()
-	if c.needsApply || n.deferredControlsReady() {
-		c.apply(ctx)
-	}
+	c.apply(ctx)
 }
 func (c *nodeControl) configure(ctx context.Context, envelope *runtimev1alpha1.Envelope, cfg *runtimev1alpha1.RuntimeConfig) error {
 	n := c.owner
@@ -72,13 +65,13 @@ func (c *nodeControl) configure(ctx context.Context, envelope *runtimev1alpha1.E
 		n.state.PendingConfigID = previousID
 		return err
 	}
-	if sameRevision {
+	if sameRevision && previousID != envelope.Id {
 		// An unchanged version can arrive with a new manager correlation ID.
 		if err := n.save(); err != nil {
 			return err
 		}
 	}
-	c.needsApply = true
+	c.nextApply = true
 	c.apply(ctx)
 	return nil
 }
@@ -87,98 +80,186 @@ func (c *nodeControl) apply(ctx context.Context) {
 		return
 	}
 	n := c.owner
-	cfg := n.state.Config.DeepCopy()
-	for revision, history := range n.state.History {
-		if revision >= cfg.Revision {
-			continue
+	var cfg *runtimev1alpha1.RuntimeConfig
+	if c.nextApply {
+		c.nextApply = false
+		cfg = n.state.Config.DeepCopy()
+		for revision, history := range n.state.History {
+			if revision >= cfg.Revision {
+				continue
+			}
+			for _, pc := range history.Pipelines {
+				cfg.History = append(cfg.History, &runtimev1alpha1.PipelineConfigRevision{Revision: revision, Config: pc.DeepCopy()})
+			}
 		}
-		for _, pc := range history.Pipelines {
-			cfg.History = append(cfg.History, &runtimev1alpha1.PipelineConfigRevision{Revision: revision, Config: pc.DeepCopy()})
-		}
+		slices.SortFunc(cfg.History, func(a, b *runtimev1alpha1.PipelineConfigRevision) int {
+			return cmp.Compare(a.Revision, b.Revision)
+		})
 	}
-	// Stable ordering makes history validation deterministic.
-	slices.SortFunc(cfg.History, func(a, b *runtimev1alpha1.PipelineConfigRevision) int {
-		if a.Revision < b.Revision {
-			return -1
-		}
-		if a.Revision > b.Revision {
-			return 1
-		}
-		return 0
-	})
 	deferred := make(map[string][]byte, len(n.state.DeferredControls))
-	for id, body := range n.state.DeferredControls {
-		deferred[id] = slices.Clone(body)
+	if n.deferredControlsReady() {
+		for id, body := range n.state.DeferredControls {
+			deferred[id] = slices.Clone(body)
+		}
 	}
 	c.applying = true
 	n.wg.Go(func() {
-		bounded, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		defer cancel()
-		c.reports.configure(cfg)
-		err := c.supervisor.apply(bounded, cfg)
+		if cfg != nil {
+			c.reports.configure(cfg)
+		}
+		progress, err := c.supervisor.apply(ctx, cfg)
 		var handled []string
 		if err == nil {
-			for id, body := range deferred {
-				envelope, decodeErr := runtimev1alpha1.DecodeEnvelope(body)
-				if decodeErr != nil {
-					err = decodeErr
-					break
-				}
-				if envelope.Revision > cfg.Revision {
-					continue
-				}
-				known := slices.ContainsFunc(cfg.Pipelines, func(pc *runtimev1alpha1.PipelineConfig) bool { return pc.Pipeline.Id == envelope.PipelineId })
-				if known {
-					if routeErr := c.supervisor.route(bounded, envelope); routeErr != nil {
-						err = routeErr
-						break
-					}
-				}
-				handled = append(handled, id)
-			}
+			handled = c.routeDeferred(ctx, progress, deferred)
 		}
-		n.submit(ctx, requestMessage{kind: "pipelines-applied", revision: cfg.Revision, failure: err, deferredIDs: handled})
+		n.submit(ctx, requestMessage{kind: "pipeline-configuration-progress", configuration: progress, failure: err, deferredIDs: handled})
 	})
 }
+
+// Already admitted controls can run while another pipeline is draining. Each
+// target owner receives its own controls in envelope order.
+func (c *nodeControl) routeDeferred(ctx context.Context, progress configurationProgress, deferred map[string][]byte) []string {
+	type controlDelivery struct {
+		id       string
+		envelope *runtimev1alpha1.Envelope
+	}
+	deliveries := make(map[string][]controlDelivery)
+	var handled []string
+	for id, body := range deferred {
+		envelope, err := runtimev1alpha1.DecodeEnvelope(body)
+		if err != nil {
+			handled = append(handled, id)
+			continue
+		}
+		if envelope.Revision > progress.revision {
+			continue
+		}
+		if _, exists := progress.pipelines[envelope.PipelineId]; !exists {
+			handled = append(handled, id)
+			continue
+		}
+		deliveries[envelope.PipelineId] = append(deliveries[envelope.PipelineId], controlDelivery{id: id, envelope: envelope})
+	}
+	// The initial route acceptance is a small local operation, but different
+	// pipelines may wait on distinct stores or handlers. Give each its own budget.
+	var group sync.WaitGroup
+	var mu sync.Mutex
+	for _, deliveries := range deliveries {
+		slices.SortFunc(deliveries, func(a, b controlDelivery) int {
+			if match := a.envelope.At.AsTime().Compare(b.envelope.At.AsTime()); match != 0 {
+				return match
+			}
+			return cmp.Compare(a.id, b.id)
+		})
+		group.Go(func() {
+			routeCtx, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			var accepted []string
+			for _, delivery := range deliveries {
+				err := c.supervisor.route(routeCtx, delivery.envelope)
+				if err != nil && !transport.IsPermanent(err) {
+					break
+				}
+				accepted = append(accepted, delivery.id)
+			}
+			mu.Lock()
+			handled = append(handled, accepted...)
+			mu.Unlock()
+		})
+	}
+	group.Wait()
+	return handled
+}
+
+// Limit a progress report to the remaining outbox slots and a small SQLite
+// transaction. The next round resumes with the observations still unpublished.
+const maxConfigurationReports = 128
+
+func (c *nodeControl) reportConfigurationProgress(progress configurationProgress) error {
+	n := c.owner
+	n.pipelineWorkers = int64(progress.workerCount)
+	if progress.revision != n.state.Config.Revision || progress.revision == 0 {
+		return nil
+	}
+	id := n.state.PendingConfigID
+	if c.reportRevision != progress.revision || id != "" && c.reportID != id {
+		c.reportRevision = progress.revision
+		c.reportID = id
+		if c.reportID == "" {
+			c.reportID = metav1.NewID()
+		}
+		c.reported = make(map[string]pipelineConfigurationProgress, len(progress.pipelines))
+	}
+	room := min(maxConfigurationReports, outboxLimit("report")-n.outboxCount("report"))
+	if room <= 0 {
+		return nil
+	}
+	var jobs []journal.Publication
+	emitted := make(map[string]pipelineConfigurationProgress)
+	allStaged := true
+	for pipeline, status := range progress.pipelines {
+		status.workers = 0 // Only the phase, message and blocking batch go on the wire.
+		if c.reported[pipeline] == status {
+			continue
+		}
+		if len(jobs) == room {
+			allStaged = false
+			break
+		}
+		job, err := n.reportPublication(runtimev1alpha1.KindConfigAck, pipeline, &runtimev1alpha1.Ack{Id: c.reportID, Revision: progress.revision, PipelineConfiguration: &runtimev1alpha1.PipelineConfigurationObservation{
+			Phase: status.phase, Message: status.message, BlockingBatchId: status.batch,
+		}})
+		if err != nil {
+			return err
+		}
+		jobs = append(jobs, job)
+		emitted[pipeline] = status
+	}
+	if progress.complete && allStaged && len(jobs) < room && !n.deferredControlsReady() && id != "" {
+		job, err := n.reportPublication(runtimev1alpha1.KindConfigAck, "", &runtimev1alpha1.Ack{Id: id, Revision: progress.revision, Success: true})
+		if err != nil {
+			return err
+		}
+		jobs = append(jobs, job)
+		n.state.PendingConfigID = ""
+	}
+	if err := n.persistReports(jobs); err != nil {
+		n.state.PendingConfigID = id
+		return err
+	}
+	for pipeline, status := range emitted {
+		c.reported[pipeline] = status
+	}
+	return nil
+}
+
 func (c *nodeControl) handleRequest(ctx context.Context, request requestMessage) bool {
 	n := c.owner
 	switch request.kind {
-	case "supervisor-statistics":
-		c.statsInFlight = false
-		n.pipelineWorkers = int64(request.workerCount)
-		request.respond(responseMessage{})
-		return true
-	case "pipelines-applied":
+	case "pipeline-configuration-progress":
 		c.applying = false
-		for _, id := range request.deferredIDs {
-			delete(n.state.DeferredControls, id)
-		}
 		if request.failure != nil {
-			c.needsApply = true
-			if c.lastFailure.IsZero() || time.Since(c.lastFailure) > time.Minute {
-				slog.Warn("pipeline modules reconciliation deferred", slog.Any("error", request.failure))
-				c.lastFailure = time.Now()
-			}
-			request.respond(responseMessage{err: n.save()})
+			c.nextApply = true
+			request.respond(responseMessage{err: request.failure})
 			return true
 		}
-		c.appliedRevision = request.revision
-		c.needsApply = n.state.Config.Revision != request.revision
-		if !c.needsApply && n.state.PendingConfigID != "" {
-			id := n.state.PendingConfigID
-			envelope, err := n.reportEnvelope(runtimev1alpha1.KindConfigAck, "", &runtimev1alpha1.Ack{Id: id, Revision: request.revision, Success: true})
-			if err == nil {
-				err = n.persistReport(envelope)
+		if request.configuration.revision == n.state.Config.Revision {
+			for _, id := range request.deferredIDs {
+				delete(n.state.DeferredControls, id)
 			}
-			if err != nil {
-				c.needsApply = true
-				request.respond(responseMessage{err: err})
-				return true
+			if len(request.deferredIDs) > 0 {
+				if err := n.save(); err != nil {
+					request.respond(responseMessage{err: err})
+					return true
+				}
 			}
-			n.state.PendingConfigID = ""
+			if err := c.reportConfigurationProgress(request.configuration); err != nil && (c.lastFailure.IsZero() || time.Since(c.lastFailure) > time.Minute) {
+				slog.Warn("pipeline configuration progress report deferred", slog.Any("error", err))
+				c.lastFailure = time.Now()
+			}
 		}
-		request.respond(responseMessage{err: n.save()})
-		if c.needsApply {
+		request.respond(responseMessage{})
+		if c.nextApply {
 			c.apply(ctx)
 		}
 		return true
@@ -207,7 +288,7 @@ func (c *nodeControl) handleRequest(ctx context.Context, request requestMessage)
 }
 
 func newNodeControl(owner *runtimeOwner, supervisor *supervisor, reports *reporter) *nodeControl {
-	c := &nodeControl{owner: owner, supervisor: supervisor, reports: reports, needsApply: true}
+	c := &nodeControl{owner: owner, supervisor: supervisor, reports: reports, nextApply: true}
 	owner.onStart = c.start
 	owner.onTick = c.tick
 	owner.onRequest = c.handleRequest

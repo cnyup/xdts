@@ -36,6 +36,7 @@ import (
 // RuntimeState holds durable state owned exclusively by one runtime module.
 // +k8s:deepcopy-gen=true
 type RuntimeState struct {
+	LoadFailureBatch   string                               `json:"load_failure_batch,omitempty"`
 	PendingConfigID    string                               `json:"pending_config_id,omitempty"`
 	MetricEpoch        string                               `json:"metric_epoch"`
 	MetricStreams      map[string]*telemetryv1alpha1.Metric `json:"metric_streams"`
@@ -47,6 +48,7 @@ type RuntimeState struct {
 	Controls         map[string]*runtimev1alpha1.PipelineControl `json:"controls"`
 	DeferredControls map[string][]byte                           `json:"deferred_controls"`
 	Stages           map[string]journal.Record                   `json:"stages"`
+	OrderedReady     map[string]map[uint64]OrderedReadyBatch     `json:"ordered_ready,omitempty"`
 	Config           *runtimev1alpha1.RuntimeConfig              `json:"config"`
 	History          map[uint64]*runtimev1alpha1.RuntimeConfig   `json:"history"`
 	Positions        map[string]*corev1alpha1.Position           `json:"positions"`
@@ -58,10 +60,11 @@ type RuntimeState struct {
 }
 
 type requestMessage struct {
-	workerCount      int
+	configuration    configurationProgress
 	failure          error
 	deferredIDs      []string
 	fullSync         FullSyncManifest
+	fullSyncBatchID  string
 	checkpointBodies [][]byte
 	accepted         chan responseMessage
 	controlWait      chan responseMessage
@@ -86,21 +89,23 @@ type requestMessage struct {
 	reply            chan responseMessage
 }
 type responseMessage struct {
-	revision         uint64
-	applied          bool
-	workers          int
-	fullSync         FullSyncManifest
-	generationFloor  uint64
-	window           []*datav1alpha1.DataBatch
-	control          *runtimev1alpha1.PipelineControl
-	stageRecord      journal.Record
-	cfg              *runtimev1alpha1.PipelineConfig
-	replayHigh       string
-	position         *corev1alpha1.Position
-	pending          *datav1alpha1.DataBatch
-	checkpointMarker []byte
-	stopped          <-chan struct{}
-	err              error
+	configuration     pipelineConfigurationProgress
+	applied           bool
+	fullSync          FullSyncManifest
+	generationFloor   uint64
+	window            []*datav1alpha1.DataBatch
+	control           *runtimev1alpha1.PipelineControl
+	receiptCompletion *runtimev1alpha1.PipelineControl
+	stageKey          string
+	stageRecord       journal.Record
+	cfg               *runtimev1alpha1.PipelineConfig
+	configRevision    uint64
+	replayHigh        string
+	position          *corev1alpha1.Position
+	pending           *datav1alpha1.DataBatch
+	checkpointMarker  []byte
+	stopped           <-chan struct{}
+	err               error
 }
 type worker struct {
 	cancel context.CancelFunc
@@ -148,9 +153,11 @@ type runtimeOwner struct {
 	encoder             *publication.Encoder
 	sender              *publication.Sender
 	stages              *stagetask.Executor
+	orderedLoadWake     map[string]chan struct{}
 	bus                 transport.Bus
 	state               RuntimeState
 	persisted           RuntimeState
+	receiptCompletions  map[string]*runtimev1alpha1.PipelineControl
 	docsPersisted       bool
 	ackReports          []ackReport
 	ackReportBytes      int
@@ -262,7 +269,7 @@ func (n *runtimeOwner) handleRequest(ctx context.Context, request requestMessage
 		request.respond(responseMessage{})
 	case "message":
 		request.respond(responseMessage{err: n.handleEnvelope(ctx, request.envelope)})
-	case "lookup", "stage-config":
+	case "lookup", "stage-config", "receipt-gc":
 		pc, ok := n.pipeline(request.pipeline, request.revision)
 		if !ok {
 			request.respond(responseMessage{err: errors.New("unknown pipeline configuration revision")})
@@ -270,6 +277,14 @@ func (n *runtimeOwner) handleRequest(ctx context.Context, request requestMessage
 		}
 		if request.kind == "stage-config" {
 			request.respond(responseMessage{cfg: pc, control: n.state.Controls[request.pipeline]})
+			return
+		}
+		if request.kind == "receipt-gc" {
+			result := responseMessage{cfg: pc, configRevision: n.state.Config.Revision, control: n.persisted.Controls[request.pipeline]}
+			if stagetask.CommandReceiptGCEnabled(pc) {
+				result.receiptCompletion, result.err = n.receiptJobDone(request.pipeline)
+			}
+			request.respond(result)
 			return
 		}
 		pending := n.state.Pending[request.pipeline]
@@ -326,9 +341,15 @@ func (n *runtimeOwner) handleRequest(ctx context.Context, request requestMessage
 			// source read or the parallel prepared-batch load gate.
 			batch.Windowed = false
 		}
+		batch.WindowSequence = 0 // Forward always waits for each Load before advancing.
 		pc, ok := n.pipeline(batch.PipelineId, batch.Revision)
 		if !ok {
 			request.respond(responseMessage{err: errors.New("unknown source pipeline")})
+			return
+		}
+		archive, items, err := n.prepareFullSyncExtract(pc, batch)
+		if err != nil {
+			request.respond(responseMessage{err: err})
 			return
 		}
 		// Validate once before admitting a batch to durable state. Heartbeat
@@ -338,33 +359,22 @@ func (n *runtimeOwner) handleRequest(ctx context.Context, request requestMessage
 			request.respond(responseMessage{err: err})
 			return
 		}
-		// Pending admission and its outbox job commit in one snapshot: a crash can
-		// no longer leave a pending batch without the job that publishes it, and
-		// each batch pays for one durable write instead of two.
-		prior, hadPrior := n.state.Pending[batch.PipelineId]
-		n.state.Pending[batch.PipelineId] = batch
 		started := time.Now()
-		job, added, err := n.stagePublication(iproto.PipelineDataRoute(batch.PipelineId), envelope, pc.Token, batch.Id)
+		job, _, err := n.stagePublication(iproto.PipelineDataRoute(batch.PipelineId), envelope, pc.Token, batch.Id)
 		if err == nil {
+			n.state.Pending[batch.PipelineId] = batch
 			// A stopped selector may be draining a raw reservation left by
 			// a cancelled extractor. Persist its Lua result for any retry.
 			if entries := n.state.Windows[batch.PipelineId]; len(entries) > 0 && entries[0].Batch.Id == batch.Id {
 				entries[0] = PendingWindowBatch{Batch: batch}
 			}
-			err = n.save()
+			if len(items) > 0 {
+				n.state.FullSync[archive.CommandID] = archive
+			}
+			err = n.saveWith(items...)
 		}
 		workermodel.Trace(ctx, batch, "dispatch", "queued", started, 0, nil, err)
 		if err != nil {
-			// A failed save already restored the persisted state; this also covers
-			// an error raised before the save.
-			if hadPrior {
-				n.state.Pending[batch.PipelineId] = prior
-			} else {
-				delete(n.state.Pending, batch.PipelineId)
-			}
-			if added {
-				delete(n.state.Outbox, job.ID)
-			}
 			request.respond(responseMessage{err: err})
 			return
 		}
@@ -380,7 +390,8 @@ func (n *runtimeOwner) handleRequest(ctx context.Context, request requestMessage
 	case "config-ready":
 		if n.transition != nil && n.transition.Revision == request.revision {
 			n.retiring = nil // This revision joined every superseded worker.
-			if err := n.startWorkers(ctx); err != nil {
+			n.executionFailure = n.startWorkers(ctx)
+			if err := n.executionFailure; err != nil {
 				n.wg.Go(func() {
 					timer := time.NewTimer(time.Second)
 					defer timer.Stop()
@@ -449,18 +460,29 @@ func (n *runtimeOwner) handleRequest(ctx context.Context, request requestMessage
 		slog.Error("pipeline worker failed", slog.String("pipeline_id", request.status.PipelineId), slog.String("stage", fields["stage"]), slog.String("reason", request.status.Message), slog.Any("details", fields))
 		request.respond(responseMessage{})
 	case "command-complete":
-		delete(n.workers, "command/"+request.command.Id)
+		var job journal.Publication
+		if isKeyCommand(request.command.Action) && request.command.Status == "completed" {
+			pc, _ := n.pipeline(request.command.PipelineId, 0)
+			var err error
+			job, err = n.stageReceiptJobDone(pc, request.command.Id, request.control)
+			if err != nil {
+				request.respond(responseMessage{err: err})
+				return
+			}
+		}
 		if isKeyCommand(request.command.Action) && request.command.Status == "failed" {
 			// A batch that a failed key command left in flight must not keep the pipeline from starting.
 			n.discardFullSyncBatch(request.command.PipelineId, request.command.Id)
 		}
-		// A key command that took the incremental source over gives it back, whatever way it ended.
-		n.releaseKeyHold(request.command)
 		n.state.Commands[request.command.Id] = commandForState(request.command)
 		if isFullSync(request.command.Action) && request.command.Status == "completed" && !request.command.Position.IsZero() {
 			n.state.Positions[request.command.PipelineId] = iproto.CloneMessage(request.command.Position)
 		}
-		err := n.save()
+		err := n.saveReceiptJobDone(job)
+		if err == nil || job.ID == "" {
+			delete(n.workers, "command/"+request.command.Id)
+			n.releaseKeyHold(request.command)
+		}
 		if err == nil {
 			n.report(ctx, runtimev1alpha1.KindCommandAck, request.command.PipelineId, request.command)
 		} else {
@@ -1088,7 +1110,16 @@ func (n *runtimeOwner) helloPayload() *runtimev1alpha1.Hello {
 			workers++
 		}
 	}
-	return &runtimev1alpha1.Hello{Name: n.config.GetName(), Revision: n.state.Config.Revision, Version: "xdts-go-v1", System: &corev1alpha1.SystemInfo{Os: runtime.GOOS, Architecture: runtime.GOARCH, Cpus: int64(runtime.NumCPU()), Goroutines: int64(runtime.NumGoroutine()), HeapAlloc: memory.HeapAlloc, HeapSys: memory.HeapSys, UptimeSeconds: int64(time.Since(n.startedAt).Seconds()), Workers: workers + n.pipelineWorkers, Version: "xdts-go-v1", Capabilities: []string{runtimev1alpha1.CapabilityVerify, runtimev1alpha1.CapabilityVerifyRepair}}}
+	capabilities := []string{
+		runtimev1alpha1.CapabilityVerify, runtimev1alpha1.CapabilityVerifyRepair,
+		runtimev1alpha1.CapabilityPipelineConfiguration, runtimev1alpha1.CapabilityTargetOrderedSETL,
+		runtimev1alpha1.CapabilityBoundedFullSync, runtimev1alpha1.CapabilitySnapshotResume,
+		runtimev1alpha1.CapabilitySnapshotResumeLua,
+		runtimev1alpha1.CapabilityAtomicLoadReceipt,
+		runtimev1alpha1.CapabilityAtomicReceiptGC,
+		runtimev1alpha1.CapabilityAtomicCommandReceiptGC,
+	}
+	return &runtimev1alpha1.Hello{Name: n.config.GetName(), Revision: n.state.Config.Revision, Version: "xdts-go-v1", System: &corev1alpha1.SystemInfo{Os: runtime.GOOS, Architecture: runtime.GOARCH, Cpus: int64(runtime.NumCPU()), Goroutines: int64(runtime.NumGoroutine()), HeapAlloc: memory.HeapAlloc, HeapSys: memory.HeapSys, UptimeSeconds: int64(time.Since(n.startedAt).Seconds()), Workers: workers + n.pipelineWorkers, Version: "xdts-go-v1", Capabilities: capabilities}}
 }
 
 func (n *runtimeOwner) workerError(ctx context.Context, pipeline, stage string, failure error, work workermodel.Failure) {

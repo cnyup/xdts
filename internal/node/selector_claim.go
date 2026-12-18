@@ -11,6 +11,7 @@ import (
 	workermodel "xdts.io/mysql/internal/node/worker"
 	"xdts.io/mysql/internal/transport"
 	corev1alpha1 "xdts.io/mysql/proto/core/v1alpha1"
+	datav1alpha1 "xdts.io/mysql/proto/data/v1alpha1"
 	metav1 "xdts.io/mysql/proto/meta/v1"
 	runtimev1alpha1 "xdts.io/mysql/proto/runtime/v1alpha1"
 )
@@ -20,7 +21,10 @@ const (
 	claimResponseTimeout = 90 * time.Second
 )
 
-var errClaimResponseTimeout = errors.New("selector claim response timed out")
+var (
+	errClaimResponseTimeout = errors.New("selector claim response timed out")
+	errSnapshotFenceRetired = errors.New("snapshot receipt generation has been retired")
+)
 
 // pendingBatch and the outbox are accessed only by the node owner.
 func (n *runtimeOwner) pendingBatch(id string) bool {
@@ -67,11 +71,21 @@ func (n *runtimeOwner) pruneFencedPublications(control *runtimev1alpha1.Pipeline
 }
 
 func (n *runtimeOwner) claimSelector(ctx context.Context, pc *runtimev1alpha1.PipelineConfig, revision uint64, publisher transport.Lease, start *corev1alpha1.Position, floor uint64) (*runtimev1alpha1.PipelineControl, error) {
+	return n.claimSelectorSnapshot(ctx, pc, revision, publisher, start, floor, 0, false)
+}
+
+func (n *runtimeOwner) claimSelectorSnapshot(ctx context.Context, pc *runtimev1alpha1.PipelineConfig, revision uint64, publisher transport.Lease, start *corev1alpha1.Position, floor, snapshotGeneration uint64, resumeSnapshot bool) (*runtimev1alpha1.PipelineControl, error) {
 	for {
 		if floor == ^uint64(0) {
 			return &runtimev1alpha1.PipelineControl{}, errors.New("selector generation exhausted")
 		}
 		claim := &runtimev1alpha1.PipelineControl{Id: metav1.NewID(), PipelineId: pc.Pipeline.Id, Kind: "CLAIM", Epoch: pc.Pipeline.Parameters.PositionEpoch, Generation: floor + 1, Leadership: metav1.NewID(), SourceId: workermodel.SourceID(pc), Position: start, Initialized: true}
+		if resumeSnapshot {
+			claim.SnapshotGeneration = snapshotGeneration
+			if claim.SnapshotGeneration == 0 {
+				claim.SnapshotGeneration = claim.Generation
+			}
+		}
 		reply := make(chan responseMessage, 1)
 		registered := n.submit(ctx, requestMessage{kind: "claim-register", control: claim, controlWait: reply, revision: revision})
 		if registered.err != nil {
@@ -111,6 +125,9 @@ func (n *runtimeOwner) claimSelector(ctx context.Context, pc *runtimev1alpha1.Pi
 				return &runtimev1alpha1.PipelineControl{}, result.err
 			}
 			if !result.control.Accepted {
+				if snapshotFenceRetired(result.control.Committed, snapshotGeneration) {
+					return &runtimev1alpha1.PipelineControl{}, errSnapshotFenceRetired
+				}
 				floor = max(claim.Generation, result.control.Committed.Generation)
 				start = iproto.CloneMessage(result.control.Committed.Position)
 				continue
@@ -120,11 +137,15 @@ func (n *runtimeOwner) claimSelector(ctx context.Context, pc *runtimev1alpha1.Pi
 		if current.err != nil {
 			return &runtimev1alpha1.PipelineControl{}, current.err
 		}
-		if current.control.Generation != claim.Generation || current.control.Leadership != claim.Leadership {
+		if current.control.Generation != claim.Generation || current.control.Leadership != claim.Leadership || current.control.SnapshotGeneration != claim.SnapshotGeneration {
 			return &runtimev1alpha1.PipelineControl{}, errors.New("selector claim was superseded")
 		}
 		return current.control, nil
 	}
+}
+
+func snapshotFenceRetired(control *runtimev1alpha1.PipelineControl, origin uint64) bool {
+	return origin != 0 && control.GetInitialized() && control.GetGeneration() >= origin && control.GetSnapshotGeneration() != origin
 }
 
 func (n *runtimeOwner) forgetClaim(id string) {
@@ -163,7 +184,7 @@ func (n *runtimeOwner) handleClaimResponse(envelope *runtimev1alpha1.Envelope, r
 	if baseline == nil || baseline.Committed != nil || !baseline.Initialized || baseline.PipelineId != pc.Pipeline.Id || baseline.SourceId != workermodel.SourceID(pc) || baseline.Epoch != claim.Epoch || baseline.Generation == 0 || !metav1.ValidID(baseline.Leadership) || !positionAtLeast(baseline.Position, claim.Position) {
 		return errors.New("invalid loader checkpoint acknowledgement")
 	}
-	if response.Accepted && (baseline.Generation != claim.Generation || baseline.Leadership != claim.Leadership) {
+	if response.Accepted && (baseline.Generation != claim.Generation || baseline.Leadership != claim.Leadership || baseline.SnapshotGeneration != claim.SnapshotGeneration) {
 		return errors.New("loader accepted a different selector claim")
 	}
 	current := iproto.CloneMessage(n.state.Controls[pc.Pipeline.Id])
@@ -178,23 +199,34 @@ func (n *runtimeOwner) handleClaimResponse(envelope *runtimev1alpha1.Envelope, r
 	if !positionAtLeast(baseline.Position, current.Position) {
 		return errors.New("loader acknowledgement would rewind checkpoint")
 	}
+	if baseline.Generation == current.Generation && baseline.Leadership == current.Leadership {
+		if baseline.WindowSequence < current.WindowSequence {
+			return errors.New("loader acknowledgement would rewind the ordered checkpoint")
+		}
+		current.WindowSequence = baseline.WindowSequence
+	}
 	// A loader rejection can reveal a SQL commit whose return message was
 	// delayed or lost. Persist that confirmed position before re-claiming.
 	current.Position, current.BatchId = iproto.CloneMessage(baseline.Position), baseline.BatchId
 	n.state.Controls[pc.Pipeline.Id] = iproto.CloneMessage(current)
 	n.state.Positions[pc.Pipeline.Id] = iproto.CloneMessage(current.Position)
 	if !response.Accepted {
-		for _, entry := range n.state.Windows[pc.Pipeline.Id] {
-			if entry.Batch.FullSyncId == "" && positionAtLeast(current.Position, entry.Batch.Position) {
-				n.completeBatchPublications(entry.Batch.Id)
+		entries := n.state.Windows[pc.Pipeline.Id]
+		confirmed := slices.IndexFunc(entries, func(entry PendingWindowBatch) bool {
+			return entry.Batch.FullSyncId == "" && entry.Batch.Epoch == baseline.Epoch && entry.Batch.Id == baseline.BatchId
+		})
+		covers := func(batch *datav1alpha1.DataBatch) bool {
+			if batch.WindowSequence != 0 {
+				return checkpointCoversBatch(baseline, batch)
 			}
+			return batch.FullSyncId == "" && positionAtLeast(baseline.Position, batch.Position)
 		}
-		if pending, ok := n.state.Pending[pc.Pipeline.Id]; ok && pending.FullSyncId == "" && positionAtLeast(current.Position, pending.Position) {
+		if pending, ok := n.state.Pending[pc.Pipeline.Id]; ok && covers(pending) {
 			n.completeBatchPublications(pending.Id)
 			delete(n.state.Pending, pc.Pipeline.Id)
 		}
-		entries := n.state.Windows[pc.Pipeline.Id]
-		for len(entries) != 0 && entries[0].Batch.FullSyncId == "" && positionAtLeast(current.Position, entries[0].Batch.Position) {
+		for i := 0; len(entries) != 0 && (i <= confirmed || covers(entries[0].Batch)); i++ {
+			n.completeBatchPublications(entries[0].Batch.Id)
 			entries = entries[1:]
 		}
 		if len(entries) == 0 {
@@ -204,6 +236,7 @@ func (n *runtimeOwner) handleClaimResponse(envelope *runtimev1alpha1.Envelope, r
 			n.state.Pending[pc.Pipeline.Id] = entries[0].Batch
 		}
 	}
+	n.reconcileOrderedReady(current)
 	if err := n.save(); err != nil {
 		return err
 	}

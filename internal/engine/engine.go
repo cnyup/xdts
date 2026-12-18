@@ -530,10 +530,9 @@ func (e *Engine) loadRows(ctx context.Context, batchID string, events []*datav1a
 // statement. The server counts them in 16 bits and refuses more with error 1390.
 const maxStatementPlaceholders = 65535
 
-// loadTarget applies one target transaction. The node journals intent before COMMIT and saves
-// the receipt afterwards. An intent without a receipt marks a possible replay, so an
-// already-applied insert or a row moved by a later event can be tolerated. With
-// skip_load_exception, rejected rows are skipped and no intent is recorded.
+// loadTarget applies one target transaction. A configured MySQL receipt is
+// committed alongside the rows. The SQLite intent and receipt recover work
+// started by the legacy loader.
 func (e *Engine) loadTarget(ctx context.Context, source *corev1alpha1.DataSource, receiptID string, events []*datav1alpha1.RowEvent) error {
 	var receipt batchReceipt
 	found, err := e.loadRecord("receipt", receiptID, &receipt)
@@ -541,24 +540,15 @@ func (e *Engine) loadTarget(ctx context.Context, source *corev1alpha1.DataSource
 		return newDatabaseOperationError("target receipt read failed", err)
 	}
 	if found {
-		skippedIndices := make(map[int]bool, len(receipt.Skipped))
-		for _, index := range receipt.Skipped {
-			if index < 0 || index >= len(events) {
-				return errors.New("target skip journal read failed")
-			}
-			skippedIndices[index] = true
-		}
-		e.loadSkipped += int64(len(skippedIndices))
-		for index, event := range events {
-			if !skippedIndices[index] {
-				e.loadedEvents = append(e.loadedEvents, event)
-			}
-		}
-		return nil
+		return e.recordReceiptResult(receipt, events)
+	}
+	atomicReceipt, err := e.mysqlReceipt(source, receiptID)
+	if err != nil {
+		return err
 	}
 	keyless := slices.ContainsFunc(events, func(r *datav1alpha1.RowEvent) bool { return len(r.Keys) == 0 })
 	if e.config.LoopProtected {
-		return e.loadTracked(ctx, source, receiptID, events)
+		return e.loadTracked(ctx, source, receiptID, events, atomicReceipt)
 	}
 	skipRows := e.config.Pipeline.Parameters.SkipLoadException
 	skipNoRow := e.config.Pipeline.Parameters.SkipNoRow
@@ -570,6 +560,8 @@ func (e *Engine) loadTarget(ctx context.Context, source *corev1alpha1.DataSource
 			return newDatabaseOperationError("target intent read failed", err)
 		}
 		if replayed {
+			// Only the original legacy attempt can explain its unknown commit.
+			atomicReceipt = nil
 			if intent.Moves == nil {
 				policy = replayConflictPolicy(policy)
 			}
@@ -589,10 +581,26 @@ func (e *Engine) loadTarget(ctx context.Context, source *corev1alpha1.DataSource
 	if err != nil {
 		return newDatabaseOperationError("target transaction start failed", err)
 	}
+	defer tx.Rollback()
+	var receiptTx receiptQueries
+	if atomicReceipt != nil {
+		receiptTx = txReceiptQueries(tx)
+		origin := e.atomicReceiptOrigin(receiptID, events)
+		if !origin.validFor(source.Id) {
+			return errReceiptOrigin
+		}
+		receipt, found, err := atomicReceipt.claim(ctx, receiptTx, origin, events)
+		if err != nil {
+			return err
+		}
+		if found {
+			return e.recordReceiptResult(receipt, events)
+		}
+	}
 	// A move may have been completed by an INSERT, which cannot safely be
 	// repeated or absorbed until we know which side of COMMIT we are on.
 	var moves *movedRowIntent
-	if !skipRows && (keyless || intent.Moves != nil || policy == "OVERWRITE" || policy == "LUA" || policy == "ERROR" || policy == "STRICT" || slices.ContainsFunc(events, func(event *datav1alpha1.RowEvent) bool {
+	if atomicReceipt == nil && !skipRows && (keyless || intent.Moves != nil || policy == "OVERWRITE" || policy == "LUA" || policy == "ERROR" || policy == "STRICT" || slices.ContainsFunc(events, func(event *datav1alpha1.RowEvent) bool {
 		return canInsertMovedRow(event, skipNoRow)
 	})) {
 		if replayed && intent.Moves == nil {
@@ -800,7 +808,11 @@ func (e *Engine) loadTarget(ctx context.Context, source *corev1alpha1.DataSource
 	// Every statement has run: from here a failure to commit leaves the outcome unknown, and
 	// the intent says so to the attempt that follows. A batch that is loaded again already
 	// has one.
-	if !skipRows && !replayed {
+	if atomicReceipt != nil {
+		if err := atomicReceipt.saveSkipped(ctx, receiptTx, skippedRows); err != nil {
+			return err
+		}
+	} else if !skipRows && !replayed {
 		if err = e.saveIntent(receiptID, moves); err != nil {
 			_ = tx.Rollback()
 			return newDatabaseOperationError("target intent write failed", err)
@@ -816,11 +828,30 @@ func (e *Engine) loadTarget(ctx context.Context, source *corev1alpha1.DataSource
 	if inserted > 0 {
 		slog.Warn("updates of rows missing at the target written as inserts", slog.String("pipeline_id", e.config.Pipeline.Id), slog.String("batch_id", receiptID), slog.Int("rows", inserted))
 	}
-	if err = e.saveReceipt(ctx, receiptID, batchReceipt{Skipped: skippedRows}); err != nil {
-		return newDatabaseOperationError("target receipt write failed", err)
+	if atomicReceipt == nil {
+		if err = e.saveReceipt(ctx, receiptID, batchReceipt{Skipped: skippedRows}); err != nil {
+			return newDatabaseOperationError("target receipt write failed", err)
+		}
 	}
 	e.loadSkipped += targetSkipped
 	e.loadedEvents = append(e.loadedEvents, targetLoaded...)
+	return nil
+}
+
+func (e *Engine) recordReceiptResult(receipt batchReceipt, events []*datav1alpha1.RowEvent) error {
+	skipped := make(map[int]bool, len(receipt.Skipped))
+	for _, index := range receipt.Skipped {
+		if index < 0 || index >= len(events) {
+			return errors.New("target skip journal read failed")
+		}
+		skipped[index] = true
+	}
+	e.loadSkipped += int64(len(skipped))
+	for index, event := range events {
+		if !skipped[index] {
+			e.loadedEvents = append(e.loadedEvents, event)
+		}
+	}
 	return nil
 }
 
@@ -918,7 +949,7 @@ func compileConfiguration(cfg *runtimev1alpha1.PipelineConfig) (map[string]*mapp
 			return nil, nil, errors.New("duplicate mapping identity")
 		}
 		mappings[pair.Pair.Id] = plan
-		if strings.HasPrefix(pair.Pair.SourceTable.Name, "xdts_") || strings.HasPrefix(pair.Pair.TargetTable.Name, "xdts_") {
+		if strings.HasPrefix(strings.ToLower(pair.Pair.SourceTable.Name), "xdts_") || strings.HasPrefix(strings.ToLower(pair.Pair.TargetTable.Name), "xdts_") {
 			return nil, nil, errors.New("media name uses reserved xdts prefix")
 		}
 		if !metav1.ValidID(pair.Pair.Id) {

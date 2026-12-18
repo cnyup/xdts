@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { text } from '../i18n'
 import { holdsPipeline, keyActions, canWrite, commandFeature } from '../model'
-import type { Command, CommandAction, Node } from '../model'
+import type { Command, CommandAction, FullSyncCompletion, Node } from '../model'
 import { referenceLabel } from '../schema'
 import { useConsole } from '../store'
 import { Modal } from './UI'
@@ -38,8 +38,10 @@ export function CommandEditor({
   onClose: () => void
 }) {
   const [reviewing, setReviewing] = useState(false)
+  const [reviewedFullSyncCompletion, setReviewedFullSyncCompletion] = useState<FullSyncCompletion>()
   const [action, setAction] = useState<CommandAction>(initialAction)
   const [pipeline, setPipeline] = useState(initialPipeline)
+  const [fullSyncCompletion, setFullSyncCompletion] = useState<FullSyncCompletion>('KEEP_PAUSED')
   const [source, setSource] = useState(initialSource)
   const [file, setFile] = useState('')
   const [offset, setOffset] = useState('4')
@@ -78,6 +80,7 @@ export function CommandEditor({
     setOffset('4')
     setGTID('')
     setKeyLines('')
+    setFullSyncCompletion('KEEP_PAUSED')
     lookup.select({ schema: '', table: '' })
     setError('')
   }
@@ -107,6 +110,19 @@ export function CommandEditor({
   }
   const deletePositionAction = action === 'delete-position'
   const selectedPipeline = snapshot.pipelines.find((item) => item.id === pipeline)
+  const channel = snapshot.channels.find((item) => item.id === selectedPipeline?.channel_id)
+  const system = snapshot.nodes.find((item) => item.id === node.id)?.system
+  const boundedFullSync = fullSyncAction && !!selectedPipeline && !!system?.capabilities?.includes('bounded-full-sync')
+  const completionForCommand = boundedFullSync ? fullSyncCompletion : undefined
+  const missingFullSyncServerID = boundedFullSync && !selectedPipeline?.parameters.server_id
+  const autoStartReason = !canWrite(user, 'channels', snapshot.roles)
+    ? text.fullSyncAutoPermission
+    : !channel || snapshot.pipelines.some((item) => item.channel_id === channel.id && item.id !== pipeline)
+      ? text.fullSyncAutoExclusive
+      : ''
+  const fullSyncHint = selectedPipeline
+    ? `${text.fullSyncHint} ${boundedFullSync ? text.fullSyncBoundedHint : text.fullSyncLegacyHint}`
+    : text.fullSyncHint
   const pipelineNodes = selectedPipeline
     ? [
         ...(selectedPipeline.select_nodes ?? []),
@@ -149,7 +165,6 @@ export function CommandEditor({
     if (pipeline && !selectedPipeline) return '所选管道已不存在，请重新选择。'
     if (action === 'cancel-full-sync') return activeFullSync ? '' : text.cancelFullSyncNone
     if (activeHolding) return text.fullSyncBusy
-    const channel = snapshot.channels.find((item) => item.id === selectedPipeline?.channel_id)
     if (action === 'reset-position' && channel?.status === 'START')
       return '请先暂停或停止所属通道，等节点处理完在途批次后再重置位点。'
     if (deletePositionAction && selectedPipeline && channel?.status !== 'STOP') return text.deletePositionStop
@@ -157,7 +172,13 @@ export function CommandEditor({
       if (channel?.status === 'START') return text.fullSyncPause
       if (selectedPipeline && selectedPipeline.parameters.conflict_policy !== 'UPSERT')
         return '全量同步要求使用 UPSERT 写入策略。'
+      if (missingFullSyncServerID) return text.fullSyncServerID
       if (pendingPipelineCommand) return text.fullSyncPending
+      if (reviewing && reviewedFullSyncCompletion !== completionForCommand) return text.fullSyncCompletionChanged
+      if (fullSyncCompletion === 'START_INCREMENTAL') {
+        if (!boundedFullSync) return text.fullSyncCompletionChanged
+        if (autoStartReason) return autoStartReason
+      }
     }
     if (keyAction && pendingPipelineCommand) return text.keyPending
     if (action === 'sync-keys' && selectedPipeline && selectedPipeline.parameters.conflict_policy !== 'UPSERT')
@@ -250,6 +271,7 @@ export function CommandEditor({
     }
     if (risky && !reviewing) {
       setError('')
+      setReviewedFullSyncCompletion(completionForCommand)
       setReviewing(true)
       return
     }
@@ -258,6 +280,7 @@ export function CommandEditor({
         action,
         pipeline_id: sourceAction ? '' : pipeline,
         source_id: sourceAction ? source : '',
+        ...(completionForCommand ? { full_sync_completion: completionForCommand } : {}),
         ...(action === 'list-tables' || action === 'list-columns' ? { schema: namespace } : {}),
         ...(action === 'list-columns' ? { table } : {}),
         ...(parsedKeys
@@ -309,6 +332,12 @@ export function CommandEditor({
                   </dd>
                 </div>
               )}
+              {fullSyncAction && (
+                <div>
+                  <dt>{text.fullSyncCompletion}</dt>
+                  <dd>{text.fullSyncCompletionOptions[reviewedFullSyncCompletion ?? 'KEEP_PAUSED']}</dd>
+                </div>
+              )}
               {parsedKeys && (
                 <div>
                   <dt>{action === 'delete-keys' ? '仅删除目标表' : '同步范围'}</dt>
@@ -340,7 +369,7 @@ export function CommandEditor({
                 : deletePositionAction
                   ? text.deletePositionHint
                   : fullSyncAction
-                    ? text.fullSyncHint
+                    ? fullSyncHint
                     : action === 'restart'
                       ? '重启期间，所选范围内的同步任务会短暂中断。'
                       : action === 'reset-position'
@@ -489,7 +518,32 @@ export function CommandEditor({
               {action === 'sync-keys' ? text.syncKeysHint : text.deleteKeysHint}
             </details>
           )}
-          {fullSyncAction && <p className="callout full-width">{text.fullSyncHint}</p>}
+          {fullSyncAction && (
+            <>
+              {(boundedFullSync || fullSyncCompletion === 'START_INCREMENTAL') && (
+                <div className="form-field full-width">
+                  <label htmlFor="command-full-sync-completion">{text.fullSyncCompletion}</label>
+                  <select
+                    id="command-full-sync-completion"
+                    value={fullSyncCompletion}
+                    disabled={busy || missingFullSyncServerID}
+                    aria-describedby={autoStartReason ? 'command-full-sync-completion-hint' : undefined}
+                    onChange={(event) => {
+                      setFullSyncCompletion(event.target.value as FullSyncCompletion)
+                      setError('')
+                    }}
+                  >
+                    <option value="KEEP_PAUSED">{text.fullSyncCompletionOptions.KEEP_PAUSED}</option>
+                    <option value="START_INCREMENTAL" disabled={!boundedFullSync || !!autoStartReason}>
+                      {text.fullSyncCompletionOptions.START_INCREMENTAL}
+                    </option>
+                  </select>
+                  {autoStartReason && <small id="command-full-sync-completion-hint">{autoStartReason}</small>}
+                </div>
+              )}
+              <p className="callout full-width">{fullSyncHint}</p>
+            </>
+          )}
           {action === 'reset-position' && (
             <>
               <div className="lookup-heading full-width">

@@ -50,6 +50,9 @@ func Trace(ctx context.Context, batch *data.DataBatch, stage, outcome string, st
 	if id := batch.GetFullSyncId(); id != "" {
 		attrs = append(attrs, slog.String("command_id", id))
 	}
+	if sequence := batch.GetWindowSequence(); sequence != 0 {
+		attrs = append(attrs, slog.Uint64("window_sequence", sequence), slog.Uint64("generation", batch.GetGeneration()))
+	}
 	if attempt > 0 {
 		attrs = append(attrs, slog.Int("attempt", attempt))
 	}

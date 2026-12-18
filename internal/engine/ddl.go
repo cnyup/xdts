@@ -74,7 +74,7 @@ func (e *Engine) transformDDL(event *datav1alpha1.RowEvent, pair *runtimev1alpha
 		return event, err
 	}
 	for _, table := range stmt.tables {
-		if strings.HasPrefix(table.name, "xdts_") {
+		if strings.HasPrefix(strings.ToLower(table.name), "xdts_") {
 			return event, errors.New("ddl must not modify internal tables")
 		}
 	}
@@ -116,7 +116,7 @@ func (e *Engine) transformDDL(event *datav1alpha1.RowEvent, pair *runtimev1alpha
 			return event, mapErr
 		}
 		target := ddlTable{schema: schema, name: name}
-		if strings.HasPrefix(target.name, "xdts_") {
+		if strings.HasPrefix(strings.ToLower(target.name), "xdts_") {
 			return event, errors.New("ddl target uses reserved xdts prefix")
 		}
 		names[table.key()] = target
@@ -404,7 +404,7 @@ func (e *Engine) sourceDDL(query, schema string) (bool, error) {
 	replicated := len(tables) == 0
 	var affected ddlTable
 	for _, table := range tables {
-		if strings.HasPrefix(table.name, "xdts_") {
+		if strings.HasPrefix(strings.ToLower(table.name), "xdts_") {
 			continue
 		}
 		id, selectErr := e.sourceRules.SelectSource(table.schema, table.name)
@@ -463,7 +463,7 @@ func (e *Engine) sourceDDLEvents(query, schema string, at time.Time) ([]*datav1a
 	tables := modifiedDDLTables(node, schema)
 	selected := ""
 	for _, table := range tables {
-		if strings.HasPrefix(table.name, "xdts_") {
+		if strings.HasPrefix(strings.ToLower(table.name), "xdts_") {
 			continue
 		}
 		id, selectErr := e.sourceRules.SelectSource(table.schema, table.name)

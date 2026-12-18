@@ -39,9 +39,14 @@ type NodeStatus struct {
 	Leadership string                 `protobuf:"bytes,10,opt,name=leadership,proto3" json:"leadership,omitempty"`
 	// position_at is when position last changed. The Manager sets it when it takes the report in, and
 	// what a Node puts here is ignored.
-	PositionAt    *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=position_at,json=positionAt,proto3" json:"position_at,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	PositionAt *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=position_at,json=positionAt,proto3" json:"position_at,omitempty"`
+	// Configuration fields are set by the Manager for CONFIGURATION observations.
+	ConfigRevision        uint64 `protobuf:"varint,12,opt,name=config_revision,json=configRevision,proto3" json:"config_revision,omitempty"`
+	BlockingBatchId       string `protobuf:"bytes,13,opt,name=blocking_batch_id,json=blockingBatchId,proto3" json:"blocking_batch_id,omitempty"`
+	AppliedConfigRevision uint64 `protobuf:"varint,14,opt,name=applied_config_revision,json=appliedConfigRevision,proto3" json:"applied_config_revision,omitempty"`
+	DesiredConfigRevision uint64 `protobuf:"varint,15,opt,name=desired_config_revision,json=desiredConfigRevision,proto3" json:"desired_config_revision,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *NodeStatus) Reset() {
@@ -149,6 +154,34 @@ func (x *NodeStatus) GetPositionAt() *timestamppb.Timestamp {
 		return x.PositionAt
 	}
 	return nil
+}
+
+func (x *NodeStatus) GetConfigRevision() uint64 {
+	if x != nil {
+		return x.ConfigRevision
+	}
+	return 0
+}
+
+func (x *NodeStatus) GetBlockingBatchId() string {
+	if x != nil {
+		return x.BlockingBatchId
+	}
+	return ""
+}
+
+func (x *NodeStatus) GetAppliedConfigRevision() uint64 {
+	if x != nil {
+		return x.AppliedConfigRevision
+	}
+	return 0
+}
+
+func (x *NodeStatus) GetDesiredConfigRevision() uint64 {
+	if x != nil {
+		return x.DesiredConfigRevision
+	}
+	return 0
 }
 
 type Metric struct {
@@ -2051,7 +2084,7 @@ var File_proto_telemetry_v1alpha1_generated_proto protoreflect.FileDescriptor
 
 const file_proto_telemetry_v1alpha1_generated_proto_rawDesc = "" +
 	"\n" +
-	"(proto/telemetry/v1alpha1/generated.proto\x12&xdts.io.mysql.proto.telemetry.v1alpha1\x1a#proto/core/v1alpha1/generated.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\x96\x03\n" +
+	"(proto/telemetry/v1alpha1/generated.proto\x12&xdts.io.mysql.proto.telemetry.v1alpha1\x1a#proto/core/v1alpha1/generated.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xdb\x04\n" +
 	"\n" +
 	"NodeStatus\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1f\n" +
@@ -2071,7 +2104,11 @@ const file_proto_telemetry_v1alpha1_generated_proto_rawDesc = "" +
 	" \x01(\tR\n" +
 	"leadership\x12;\n" +
 	"\vposition_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"positionAt\"\xd6\a\n" +
+	"positionAt\x12'\n" +
+	"\x0fconfig_revision\x18\f \x01(\x04R\x0econfigRevision\x12*\n" +
+	"\x11blocking_batch_id\x18\r \x01(\tR\x0fblockingBatchId\x126\n" +
+	"\x17applied_config_revision\x18\x0e \x01(\x04R\x15appliedConfigRevision\x126\n" +
+	"\x17desired_config_revision\x18\x0f \x01(\x04R\x15desiredConfigRevision\"\xd6\a\n" +
 	"\x06Metric\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1f\n" +
 	"\vpipeline_id\x18\x02 \x01(\tR\n" +

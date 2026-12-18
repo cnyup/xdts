@@ -80,6 +80,9 @@ func (a replayEntry) compare(b replayEntry) int {
 	if c := strings.Compare(x.GetKind(), y.GetKind()); c != 0 {
 		return c
 	}
+	if c := cmp.Compare(x.GetWindowSequence(), y.GetWindowSequence()); c != 0 {
+		return c
+	}
 	if c := newReplayPosition(x.GetPosition()).compare(newReplayPosition(y.GetPosition())); c != 0 {
 		return c
 	}

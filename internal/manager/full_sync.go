@@ -7,6 +7,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"xdts.io/mysql/internal/engine/database"
 	"xdts.io/mysql/internal/engine/mapping"
 	"xdts.io/mysql/internal/iproto"
 	"xdts.io/mysql/internal/manager/resources"
@@ -20,6 +21,34 @@ import (
 )
 
 var errFullSyncConflict = errors.New("wait for the running full sync or key command before changing its pipeline configuration")
+
+// snapshotResumeEnabled negotiates once for the command. Every worker must
+// understand the snapshot lineage, including the loader that collects receipts.
+func (m *Manager) snapshotResumeEnabled(pipeline *corev1alpha1.Pipeline, revision uint64) bool {
+	if pipeline.GetParameters().GetFullsyncMode() == "consistent_snapshot" {
+		return false
+	}
+	config := m.configurationAt(pipeline.Id, revision).GetConfig()
+	pairs := config.GetPairs()
+	if len(pairs) == 0 || slices.ContainsFunc(pairs, func(pair *runtimev1alpha1.PairConfig) bool {
+		return pair.GetTarget().GetProperties()[database.AtomicReceiptSchemaProperty] == ""
+	}) {
+		return false
+	}
+	usesLua := config.HasLuaMappings()
+	for _, id := range pipelineNodes(pipeline) {
+		// The selector also runs Extract and must save its Lua output before sending it.
+		requireLuaResume := usesLua && slices.Contains(pipeline.SelectNodes, id)
+		if !slices.ContainsFunc(m.state.Snapshot.Nodes, func(node *corev1alpha1.Node) bool {
+			capabilities := node.GetSystem().GetCapabilities()
+			return node.GetId() == id && slices.Contains(capabilities, runtimev1alpha1.CapabilitySnapshotResume) &&
+				(!requireLuaResume || slices.Contains(capabilities, runtimev1alpha1.CapabilitySnapshotResumeLua))
+		}) {
+			return false
+		}
+	}
+	return true
+}
 
 func (m *Manager) appendCommand(command *runtimev1alpha1.Command) {
 	commands := m.state.Snapshot.Commands
@@ -42,6 +71,11 @@ func (m *Manager) pipelineConfiguration(pipeline *corev1alpha1.Pipeline) (*runti
 		return nil, err
 	}
 	pc := &runtimev1alpha1.PipelineConfig{LoopProtected: protected[pipeline.Id], Pipeline: pipeline.DeepCopy(), Pairs: []*runtimev1alpha1.PairConfig{}, Token: m.state.PipelineSecrets[pipeline.Id]}
+	if archived := m.configurationAt(pipeline.Id, s.Revision); archived != nil {
+		pc.TargetOrdered = archived.GetConfig().GetTargetOrdered()
+	} else if !pipeline.CheckpointInitialized && pipeline.GetParameters().GetParallelism() > 1 {
+		pc.TargetOrdered, _ = m.targetOrderCapability(pipeline)
+	}
 	for _, channel := range s.Channels {
 		if channel.Id == pipeline.ChannelId {
 			pc.Channel = iproto.CloneMessage(channel)
@@ -164,13 +198,14 @@ func (m *Manager) ensureSyncReady(pipeline *corev1alpha1.Pipeline, what string, 
 		return 0, errors.New("wait for the current pipeline configuration to be distributed")
 	}
 	now := time.Now().UTC()
-	for _, id := range append(append(append([]string{}, pipeline.SelectNodes...), pipeline.ExtractNodes...), pipeline.LoadNodes...) {
+	for _, id := range pipelineNodes(pipeline) {
 		index := slices.IndexFunc(m.state.Snapshot.Nodes, func(node *corev1alpha1.Node) bool { return node.Id == id })
 		if index < 0 {
 			return 0, errors.New(what + " references an unknown node")
 		}
-		node := iproto.CloneMessage(m.state.Snapshot.Nodes[index])
-		if !node.Enabled || node.Status != "ONLINE" || metav1.Time(node.LastSeen).After(now.Add(time.Minute)) || now.Sub(metav1.Time(node.LastSeen)) > m.config.HeartbeatTimeoutDuration() || node.ConfigRevision < revision {
+		node := m.state.Snapshot.Nodes[index]
+		applied, _ := m.pipelineConfigurationApplied(node, pipeline.Id, revision)
+		if !node.Enabled || node.Status != "ONLINE" || metav1.Time(node.LastSeen).After(now.Add(time.Minute)) || now.Sub(metav1.Time(node.LastSeen)) > m.config.HeartbeatTimeoutDuration() || !applied {
 			return 0, errors.New(what + " requires every assigned node online and acknowledging the current pipeline configuration")
 		}
 	}
@@ -203,7 +238,7 @@ func (m *Manager) ensureFullSyncConfigurations() error {
 		if accepted == nil || !proto.Equal(accepted, current) {
 			return errFullSyncConflict
 		}
-		for _, id := range append(append(append([]string{}, pipeline.SelectNodes...), pipeline.ExtractNodes...), pipeline.LoadNodes...) {
+		for _, id := range pipelineNodes(pipeline) {
 			if !slices.ContainsFunc(m.state.Snapshot.Nodes, func(node *corev1alpha1.Node) bool { return node.Id == id && node.Enabled }) {
 				return errFullSyncConflict
 			}
@@ -249,23 +284,29 @@ func (m *Manager) handleCommandAcknowledgment(envelope *runtimev1alpha1.Envelope
 		if staleFullSyncProgress(command.FullSync, ack.FullSync) {
 			return resources.Success(200, &apiv1alpha1.OperationResult{Ok: true}), false
 		}
+		if err := validateFullSyncReplay(command, ack); err != nil {
+			return resources.Failure(400, err.Error()), false
+		}
+		if staleFullSyncReplay(command.FullSync, ack.FullSync) {
+			return resources.Success(200, &apiv1alpha1.OperationResult{Ok: true}), false
+		}
 		if previous := command.FullSync; previous != nil && ack.FullSync.Attempt > previous.Attempt && command.Status != "PENDING" {
 			// A restarted scan is a fresh snapshot: a streaming attempt may have
 			// published rows, which the next one sends again and UPSERT absorbs. Its
 			// durable reports can replay out of order, so accept the newest valid
 			// phase.
-			if previous.Stage != "SCANNING" && previous.Stage != "STREAMING" {
-				return resources.Failure(409, "full sync can restart only a scanning or streaming attempt"), false
+			if !activeFullSyncStage(previous.Stage) {
+				return resources.Failure(409, "full sync can restart only an active attempt"), false
 			}
 		}
-		if ack.FullSync.Stage == "COMPLETED" && !validBinlogPosition(ack.Position) {
+		if ack.FullSync.Stage == "COMPLETED" && command.FullSyncCompletion == "" && !validBinlogPosition(ack.Position) {
 			return resources.Failure(400, "full sync completion requires a valid binlog position"), false
 		}
 		progress := iproto.CloneMessage(ack.FullSync)
 		command.FullSync = progress
 		command.Message = truncateReportMessage(ack.Message)
 		command.At = metav1.Timestamp(now)
-		if progress.Stage == "SCANNING" || progress.Stage == "STREAMING" {
+		if activeFullSyncStage(progress.Stage) {
 			command.Status = "RUNNING"
 			for i := range m.state.Outbox {
 				pending := &m.state.Outbox[i]
@@ -296,7 +337,7 @@ func (m *Manager) handleCommandAcknowledgment(envelope *runtimev1alpha1.Envelope
 	})
 	delete(m.lastCommandProbe, ack.Id)
 	if isFullSyncAction(command.Action) && ack.Success {
-		if err := m.markCheckpointInitialized(command.PipelineId); err != nil {
+		if err := m.completeFullSync(command); err != nil {
 			return resources.Failure(500, "checkpoint initialization could not be persisted"), false
 		}
 	}
@@ -314,12 +355,22 @@ func holdsPipeline(action string) bool { return isFullSyncAction(action) || isKe
 
 func isActiveCommand(status string) bool { return status == "PENDING" || status == "RUNNING" }
 
+func activeFullSyncStage(stage string) bool {
+	return stage == "SCANNING" || stage == "STREAMING" || stage == "REPLAYING"
+}
+
 func validateFullSyncProgress(progress *runtimev1alpha1.FullSyncProgress, success bool) error {
-	if progress == nil || progress.Attempt == 0 || progress.Tables > 10000 || progress.TotalBatches > 1000000 || !slices.Contains([]string{"SCANNING", "STREAMING", "COMPLETED", "FAILED"}, progress.Stage) || progress.LoadedRows > progress.ScannedRows || progress.CompletedBatches > progress.TotalBatches {
+	if progress == nil || progress.Attempt == 0 || progress.Tables > 10000 || progress.TotalBatches > 1000000 || !slices.Contains([]string{"SCANNING", "STREAMING", "REPLAYING", "COMPLETED", "FAILED"}, progress.Stage) || progress.LoadedRows > progress.ScannedRows || progress.CompletedBatches > progress.TotalBatches {
 		return errors.New("invalid full sync progress")
+	}
+	if success && activeFullSyncStage(progress.Stage) {
+		return errors.New("active full sync cannot report success")
 	}
 	if progress.Stage == "SCANNING" && (progress.LoadedRows != 0 || progress.CompletedBatches != 0) {
 		return errors.New("scanning progress cannot contain loaded batches")
+	}
+	if progress.Stage == "REPLAYING" && (progress.LoadedRows != progress.ScannedRows || progress.CompletedBatches != progress.TotalBatches) {
+		return errors.New("full sync replay requires every scanned row and batch loaded")
 	}
 	if progress.Stage == "COMPLETED" && (!success || progress.LoadedRows != progress.ScannedRows || progress.CompletedBatches != progress.TotalBatches) {
 		return errors.New("full sync completion requires every scanned row and batch loaded")
@@ -333,6 +384,9 @@ func validateFullSyncProgress(progress *runtimev1alpha1.FullSyncProgress, succes
 func staleFullSyncProgress(previous, next *runtimev1alpha1.FullSyncProgress) bool {
 	if previous == nil {
 		return false
+	}
+	if previous.Stage == "REPLAYING" && (next.Stage == "SCANNING" || next.Stage == "STREAMING") {
+		return true
 	}
 	if previous.Attempt != next.Attempt {
 		return next.Attempt < previous.Attempt

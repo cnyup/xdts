@@ -120,7 +120,7 @@ func (e *Engine) syncKeys(ctx context.Context, runID string, request KeyRequest,
 	if len(request.Columns) == 0 || len(request.Keys) == 0 {
 		return result, permanentError("key request names no keys")
 	}
-	if !metav1.ValidIdentifier(request.Schema) || !metav1.ValidIdentifier(request.Table) || strings.HasPrefix(request.Table, "xdts_") {
+	if !metav1.ValidIdentifier(request.Schema) || !metav1.ValidIdentifier(request.Table) || strings.HasPrefix(strings.ToLower(request.Table), "xdts_") {
 		return result, permanentError("key request names an unsupported table")
 	}
 	source, err := e.keySource()

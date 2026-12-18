@@ -181,7 +181,7 @@ func (n *runtimeOwner) handleControlEnvelope(ctx context.Context, envelope *runt
 		return nil
 	}
 	authority := iproto.CloneMessage(pc)
-	if c.Kind == "CLAIM" || c.Kind == "COMMIT" || c.Kind == iproto.ControlCommitFailed || c.Kind == "STATE" {
+	if c.Kind == "CLAIM" || c.Kind == "COMMIT" || c.Kind == iproto.ControlCommitFailed || c.Kind == "STATE" || c.Kind == iproto.ControlReceiptJobDone {
 		if historical, exists := n.pipeline(c.PipelineId, envelope.Revision); exists {
 			authority = iproto.CloneMessage(historical)
 		} else {
@@ -190,7 +190,7 @@ func (n *runtimeOwner) handleControlEnvelope(ctx context.Context, envelope *runt
 	}
 	allowed := false
 	switch c.Kind {
-	case "CLAIM", "STATE":
+	case "CLAIM", "STATE", iproto.ControlReceiptJobDone:
 		allowed = slices.Contains(authority.Pipeline.SelectNodes, envelope.NodeId)
 	case "COMMIT", iproto.ControlCommitFailed, "CLAIM_ACK", "CLAIM_REJECT":
 		allowed = slices.Contains(authority.Pipeline.LoadNodes, envelope.NodeId)
@@ -201,6 +201,12 @@ func (n *runtimeOwner) handleControlEnvelope(ctx context.Context, envelope *runt
 	}
 	if !allowed {
 		return errors.New("pipeline control sender is not assigned")
+	}
+	if c.SnapshotGeneration > c.Generation || (c.SnapshotGeneration != 0 && c.Kind != "CLAIM" && c.Kind != "STATE" && c.Kind != iproto.ControlReceiptJobDone) {
+		return transport.Permanent(errors.New("invalid snapshot receipt generation"))
+	}
+	if c.Kind == iproto.ControlReceiptJobDone {
+		return n.keepReceiptJobDone(pc, authority, c)
 	}
 	if c.Kind == "CLAIM_ACK" || c.Kind == "CLAIM_REJECT" {
 		if err := n.handleClaimResponse(envelope, c, pc); err != nil {
@@ -274,11 +280,13 @@ func (n *runtimeOwner) handleControlEnvelope(ctx context.Context, envelope *runt
 	}
 	switch c.Kind {
 	case iproto.ControlCommitFailed:
-		n.failWindowBatch(c)
-		return nil
+		return n.failWindowBatch(ctx, c)
 	case "STATE":
 		if !c.Initialized || c.Generation == 0 || !metav1.ValidID(c.Leadership) {
 			return transport.Permanent(errors.New("invalid selector state mirror"))
+		}
+		if c.WindowSequence != 0 && (!authority.TargetOrdered || !metav1.ValidID(c.BatchId)) {
+			return transport.Permanent(errors.New("invalid ordered selector state mirror"))
 		}
 		if current.Initialized {
 			if c.Generation < current.Generation {
@@ -287,10 +295,22 @@ func (n *runtimeOwner) handleControlEnvelope(ctx context.Context, envelope *runt
 			if c.Generation == current.Generation && (c.Leadership != current.Leadership || !positionAtLeast(c.Position, current.Position)) {
 				return nil
 			}
+			if c.Generation == current.Generation && c.SnapshotGeneration != current.SnapshotGeneration {
+				return transport.Permanent(errors.New("selector state changed the snapshot receipt generation"))
+			}
+			if c.Generation == current.Generation && c.WindowSequence < current.WindowSequence {
+				return nil
+			}
+			if c.Generation == current.Generation && c.WindowSequence != 0 && c.WindowSequence == current.WindowSequence && (c.BatchId != current.BatchId || !current.Position.Equal(c.Position)) {
+				return transport.Permanent(errors.New("ordered selector state conflicts with the committed sequence"))
+			}
 			if c.Generation > current.Generation && !positionAtLeast(c.Position, current.Position) {
 				// Within an epoch the mirror's position only moves forward: a state that is
 				// behind it now stays behind it, however often it is delivered.
 				return transport.Permanent(errCheckpointRewind)
+			}
+			if snapshotFenceRetired(current, c.SnapshotGeneration) {
+				return transport.Permanent(errSnapshotFenceRetired)
 			}
 		}
 		if c.Generation > current.Generation && envelope.NodeId != n.config.GetId() {
@@ -304,7 +324,7 @@ func (n *runtimeOwner) handleControlEnvelope(ctx context.Context, envelope *runt
 		n.state.Positions[c.PipelineId] = iproto.CloneMessage(c.Position)
 		// Recovery may retain old-generation data even with the same mirror.
 		// Pruning always runs; only a complete no-op can skip the snapshot.
-		if !unchanged || len(n.state.Outbox) != outboxSize {
+		if pruned := n.reconcileOrderedReady(c); pruned || !unchanged || len(n.state.Outbox) != outboxSize {
 			if err := n.save(); err != nil {
 				return err
 			}
@@ -319,7 +339,7 @@ func (n *runtimeOwner) handleControlEnvelope(ctx context.Context, envelope *runt
 		}
 		return nil
 	case "CLAIM":
-		if c.Generation == 0 || !metav1.ValidID(c.Leadership) || !c.Initialized {
+		if c.Generation == 0 || c.WindowSequence != 0 || !metav1.ValidID(c.Leadership) || !c.Initialized {
 			return errors.New("invalid selector claim")
 		}
 		if current.Initialized && c.Generation < current.Generation {
@@ -329,10 +349,13 @@ func (n *runtimeOwner) handleControlEnvelope(ctx context.Context, envelope *runt
 			if c.Leadership != current.Leadership {
 				return n.sendClaimResult(pc, envelope.Revision, c, current, false)
 			}
+			if c.SnapshotGeneration != current.SnapshotGeneration {
+				return transport.Permanent(errors.New("selector claim changed the snapshot receipt generation"))
+			}
 			return n.sendClaimResult(pc, envelope.Revision, c, current, true)
 		}
 		// A new owner resumes the last confirmed checkpoint, never its local head.
-		if current.Initialized && !positionAtLeast(c.Position, current.Position) {
+		if current.Initialized && (!positionAtLeast(c.Position, current.Position) || snapshotFenceRetired(current, c.SnapshotGeneration)) {
 			return n.sendClaimResult(pc, envelope.Revision, c, current, false)
 		}
 		if envelope.NodeId != n.config.GetId() {
@@ -341,6 +364,7 @@ func (n *runtimeOwner) handleControlEnvelope(ctx context.Context, envelope *runt
 		n.state.Controls[c.PipelineId] = iproto.CloneMessage(c)
 		n.pruneFencedPublications(c)
 		n.state.Positions[c.PipelineId] = iproto.CloneMessage(c.Position)
+		n.reconcileOrderedReady(c)
 		if err := n.save(); err != nil {
 			return err
 		}
@@ -361,6 +385,23 @@ func (n *runtimeOwner) handleControlEnvelope(ctx context.Context, envelope *runt
 			return errors.New("invalid committed batch identity")
 		}
 		duplicate := current.BatchId == c.BatchId && current.Position.Equal(c.Position)
+		if c.WindowSequence != 0 {
+			if !authority.TargetOrdered || c.Generation == 0 {
+				return transport.Permanent(errors.New("ordered commit requires a fenced ordered pipeline"))
+			}
+			if c.WindowSequence < current.WindowSequence {
+				return nil
+			}
+			if c.WindowSequence == current.WindowSequence && !duplicate {
+				return transport.Permanent(errors.New("ordered commit conflicts with the committed sequence"))
+			}
+			if c.WindowSequence > current.WindowSequence && c.WindowSequence-current.WindowSequence != 1 {
+				return errors.New("ordered commit has an uncommitted predecessor")
+			}
+			duplicate = duplicate && current.WindowSequence == c.WindowSequence
+		} else if current.WindowSequence != 0 {
+			return transport.Permanent(errors.New("unsequenced commit in ordered window"))
+		}
 		if duplicate && !n.pendingBatch(c.BatchId) {
 			if waiting := n.waits[c.BatchId]; waiting != nil {
 				delete(n.waits, c.BatchId)
@@ -383,7 +424,7 @@ func (n *runtimeOwner) handleControlEnvelope(ctx context.Context, envelope *runt
 		}
 		if len(entries) > 0 {
 			head := entries[0]
-			if head.Batch.Stage == "extract" || head.Batch.Windowed && !head.Loading ||
+			if head.Batch.Stage == "extract" || head.Batch.WindowSequence != c.WindowSequence || head.Batch.Windowed && c.WindowSequence == 0 && !head.Loading ||
 				head.Batch.Generation != c.Generation || head.Batch.Leadership != c.Leadership ||
 				!head.Batch.Position.Equal(c.Position) {
 				return transport.Permanent(errors.New("commit does not match the dispatched window head"))
@@ -401,6 +442,7 @@ func (n *runtimeOwner) handleControlEnvelope(ctx context.Context, envelope *runt
 			current.PipelineId = c.PipelineId
 			current.Initialized = true
 			current.BatchId = c.BatchId
+			current.WindowSequence = c.WindowSequence
 			n.state.Controls[c.PipelineId] = iproto.CloneMessage(current)
 			if c.Position.GetFile() != "" || c.Position.GetGtid() != "" {
 				n.state.Positions[c.PipelineId] = iproto.CloneMessage(c.Position)
@@ -413,10 +455,14 @@ func (n *runtimeOwner) handleControlEnvelope(ctx context.Context, envelope *runt
 		if completed {
 			delete(n.state.Pending, c.PipelineId)
 		}
+		if n.state.LoadFailureBatch == c.BatchId {
+			n.state.LoadFailureBatch = ""
+		}
 		n.completeBatchPublications(c.BatchId)
 		if err := n.commitWindow(c); err != nil {
 			return err
 		}
+		n.reconcileOrderedReady(current)
 		started := time.Now()
 		err := n.save()
 		if completed {
@@ -521,6 +567,7 @@ func (n *runtimeOwner) resetEpochs(old, next *runtimev1alpha1.RuntimeConfig) {
 		delete(n.state.Pending, id)
 		delete(n.state.Controls, id)
 		delete(n.state.Windows, id)
+		delete(n.state.OrderedReady, id)
 		for key, job := range n.state.Outbox {
 			envelope, err := runtimev1alpha1.DecodeEnvelope(job.Body)
 			if err == nil && envelope.PipelineId == id && envelope.Kind == runtimev1alpha1.KindData {

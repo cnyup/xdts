@@ -304,6 +304,10 @@ type NodeStatusRow struct {
 	// PositionAt is when Position last changed, see NodeStatus.
 	PositionAt           *time.Time `gorm:"precision:6"`
 	PositionAtNanosecond uint16     `gorm:"not null"`
+
+	ConfigRevision        uint64 `gorm:"not null;default:0"`
+	AppliedConfigRevision uint64 `gorm:"not null;default:0"`
+	BlockingBatchID       string `gorm:"type:varbinary(80)"`
 }
 
 // TableName selects the table for the latest pipeline stage observations.
@@ -430,6 +434,7 @@ type CommandRow struct {
 	CompletedAt           *time.Time                        `gorm:"precision:6"`
 	CompletedAtNanosecond uint16                            `gorm:"not null"`
 	FullSync              *runtimev1alpha1.FullSyncProgress `gorm:"serializer:xdts_json;type:json"`
+	FullSyncCompletion    string                            `gorm:"type:varchar(32)"`
 	Metadata              *runtimev1alpha1.MetadataResult   `gorm:"serializer:xdts_json;type:json"`
 	SourceConfig          *corev1alpha1.DataSource          `gorm:"serializer:xdts_json;type:json"`
 	KeyColumns            []string                          `gorm:"serializer:xdts_json;type:json"`

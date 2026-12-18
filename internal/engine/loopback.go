@@ -24,13 +24,13 @@ var errLoopUnavailable = errors.New("LOOP_CONTROL_UNAVAILABLE: exact transaction
 
 const maxRouteLength = 256
 
-func (e *Engine) routeTransaction(ctx context.Context, rows []*data.RowEvent, source, gtid, transaction string, committed time.Time) ([]*data.RowEvent, error) {
+func (e *Engine) routeTransaction(ctx context.Context, rows []*data.RowEvent, source, gtid, transaction string, committed time.Time, origin *receiptOrigin) ([]*data.RowEvent, error) {
 	if len(rows) == 0 {
 		return nil, nil
 	}
 	path := []string{source}
 	root := transaction
-	if e.config.LoopProtected && rows[0].Kind != "ddl" {
+	if origin == nil && e.config.LoopProtected && rows[0].Kind != "ddl" {
 		index, ok := e.store.(store.Provenance)
 		if !ok || gtid == "" {
 			return nil, errLoopUnavailable
@@ -38,7 +38,7 @@ func (e *Engine) routeTransaction(ctx context.Context, rows []*data.RowEvent, so
 		deadline, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		for {
-			origin, err := index.LookupOrigin(deadline, source, gtid)
+			legacy, err := index.LookupOrigin(deadline, source, gtid)
 			if errors.Is(err, store.ErrOriginPending) {
 				if !waitFor(deadline, 20*time.Millisecond) {
 					return nil, store.ErrOriginPending
@@ -48,17 +48,20 @@ func (e *Engine) routeTransaction(ctx context.Context, rows []*data.RowEvent, so
 			if err != nil {
 				return nil, err
 			}
-			if origin != nil {
-				if slices.Contains(origin.Visited, e.config.Pipeline.TargetId) {
-					e.loopFiltered++
-					slog.Debug("loop transaction skipped", slog.String("pipeline_id", e.config.Pipeline.Id), slog.String("gtid", gtid), slog.Int("rows", len(rows)))
-					return nil, nil
-				}
-				path = append(slices.Clone(origin.Visited), source)
-				root = origin.Transaction
+			if legacy != nil {
+				origin = &receiptOrigin{Transaction: legacy.Transaction, Visited: legacy.Visited}
 			}
 			break
 		}
+	}
+	if origin != nil {
+		if slices.Contains(origin.Visited, e.config.Pipeline.TargetId) {
+			e.loopFiltered++
+			slog.Debug("loop transaction skipped", slog.String("pipeline_id", e.config.Pipeline.Id), slog.String("gtid", gtid), slog.Int("rows", len(rows)))
+			return nil, nil
+		}
+		path = append(slices.Clone(origin.Visited), source)
+		root = origin.Transaction
 	}
 	if len(path) > maxRouteLength {
 		return nil, errLoopUnavailable
@@ -75,7 +78,7 @@ func (e *Engine) routeTransaction(ctx context.Context, rows []*data.RowEvent, so
 	return rows, nil
 }
 
-func (e *Engine) loadTracked(ctx context.Context, source *core.DataSource, receipt string, rows []*data.RowEvent) error {
+func (e *Engine) loadTracked(ctx context.Context, source *core.DataSource, receipt string, rows []*data.RowEvent, atomicReceipt *mysqlReceipt) error {
 	index, ok := e.store.(store.Provenance)
 	if !ok || len(rows) == 0 || source.Id != e.config.Pipeline.TargetId {
 		return errLoopUnavailable
@@ -107,6 +110,24 @@ func (e *Engine) loadTracked(ctx context.Context, source *core.DataSource, recei
 		return newDatabaseOperationError("target begin failed", err)
 	}
 	// Closing the dedicated session rolls back on every error before COMMIT.
+	var receiptTx receiptQueries
+	if atomicReceipt != nil {
+		receiptTx = nativeReceiptQueries(conn)
+		if err := requireReceiptInBinlog(ctx, conn, receiptTx, atomicReceipt.schema); err != nil {
+			return err
+		}
+		origin := receiptOrigin{Transaction: root, Visited: path}
+		if !origin.validFor(source.Id) {
+			return errReceiptOrigin
+		}
+		result, found, err := atomicReceipt.claim(ctx, receiptTx, origin, rows)
+		if err != nil {
+			return err
+		}
+		if found {
+			return e.recordReceiptResult(result, rows)
+		}
+	}
 	wrote := false
 	var skipped []int
 	var applied []*data.RowEvent
@@ -202,7 +223,15 @@ func (e *Engine) loadTracked(ctx context.Context, source *core.DataSource, recei
 		wrote = wrote || count > 0
 		applied = append(applied, r)
 	}
-	if !wrote {
+	if atomicReceipt != nil {
+		if err = atomicReceipt.saveSkipped(ctx, receiptTx, skipped); err != nil {
+			return err
+		}
+		if err = conn.Commit(); err != nil {
+			return newDatabaseOperationError("target transaction commit failed", err)
+		}
+		e.observeCommit(rows)
+	} else if !wrote {
 		if err = conn.Rollback(); err != nil {
 			return newDatabaseOperationError("target rollback failed", err)
 		}

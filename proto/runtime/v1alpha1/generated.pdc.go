@@ -233,6 +233,25 @@ func (in *PipelineConfigRevision) DeepCopy() *PipelineConfigRevision {
 }
 
 // DeepCopyInto copies the complete message without copying Protobuf runtime state.
+func (in *PipelineConfigurationObservation) DeepCopyInto(out *PipelineConfigurationObservation) {
+	if in == out {
+		return
+	}
+	proto.Reset(out)
+	if in != nil {
+		proto.Merge(out, in)
+	}
+}
+
+// DeepCopy returns an independently owned message, preserving a nil receiver.
+func (in *PipelineConfigurationObservation) DeepCopy() *PipelineConfigurationObservation {
+	if in == nil {
+		return nil
+	}
+	return proto.Clone(in).(*PipelineConfigurationObservation)
+}
+
+// DeepCopyInto copies the complete message without copying Protobuf runtime state.
 func (in *PipelineControl) DeepCopyInto(out *PipelineControl) {
 	if in == out {
 		return

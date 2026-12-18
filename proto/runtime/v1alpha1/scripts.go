@@ -38,6 +38,16 @@ func (x *RuntimeConfig) ValidateScripts() error {
 	return nil
 }
 
+// HasLuaMappings reports whether the pipeline runs Lua during extraction.
+func (x *PipelineConfig) HasLuaMappings() bool {
+	for _, pair := range x.GetPairs() {
+		if pair.GetScript() != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateScripts verifies script binding, size and execution bounds.
 func (x *PipelineConfig) ValidateScripts() error {
 	for _, pair := range x.GetPairs() {

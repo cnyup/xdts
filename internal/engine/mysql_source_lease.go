@@ -195,6 +195,23 @@ func (l *sourceLease) close() {
 // RunSourceWithPending holds the source lease, emits any pending batch, and then
 // streams binlog batches while checking lease ownership around every emission.
 func (e *Engine) RunSourceWithPending(ctx context.Context, start *corev1alpha1.Position, pending *datav1alpha1.DataBatch, emit func(context.Context, *datav1alpha1.DataBatch) error) error {
+	return e.runLeasedSource(ctx, start, pending, nil, emit)
+}
+
+// ReplayThrough reads committed transactions until the source position covers high.
+// The final callback may contain only a position when the boundary has no mapped rows.
+func (e *Engine) ReplayThrough(ctx context.Context, start *corev1alpha1.Position, high string, emit func(context.Context, *datav1alpha1.DataBatch) error) error {
+	if high == "" || start.GetGtid() == "" {
+		return errors.New("bounded replay requires a start position and an end GTID")
+	}
+	bound, err := newReplayWindow(high, start.GetGtid())
+	if err != nil || !bound.active() {
+		return err
+	}
+	return e.runLeasedSource(ctx, start, nil, bound, emit)
+}
+
+func (e *Engine) runLeasedSource(ctx context.Context, start *corev1alpha1.Position, pending *datav1alpha1.DataBatch, bound *replayWindow, emit func(context.Context, *datav1alpha1.DataBatch) error) error {
 	if len(e.config.Pairs) == 0 {
 		return errors.New("pipeline has no pairs")
 	}
@@ -230,7 +247,7 @@ func (e *Engine) RunSourceWithPending(ctx context.Context, start *corev1alpha1.P
 		}
 		start = iproto.CloneMessage(pending.Position)
 	}
-	err = e.runSource(workCtx, start, guardedEmit)
+	err = e.runSource(workCtx, start, bound, guardedEmit)
 	select {
 	case lostErr := <-lost:
 		return lostErr

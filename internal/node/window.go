@@ -89,6 +89,15 @@ func (n *runtimeOwner) startWindowBatch(request requestMessage) responseMessage 
 		return responseMessage{err: errors.New("unknown pending pipeline revision")}
 	}
 	if request.kind == "window-reserve" {
+		sequence, err := windowSequence(current.TargetOrdered && pc.TargetOrdered && control.Generation != 0, control, entries, index)
+		if err != nil {
+			return responseMessage{err: err}
+		}
+		batch.WindowSequence = sequence
+	} else {
+		batch.WindowSequence = entries[index].Batch.WindowSequence
+	}
+	if request.kind == "window-reserve" {
 		// Select alone appends entries. A crash before Extract finishes leaves
 		// a raw batch, so recovery can restart precisely at the missing stage.
 		if index < 0 {
@@ -100,27 +109,65 @@ func (n *runtimeOwner) startWindowBatch(request requestMessage) responseMessage 
 				n.state.Pending[batch.PipelineId] = batch
 			}
 			return responseMessage{err: n.save()}
+		} else if original := entries[index].Batch; original.WindowSequence != batch.WindowSequence || original.Generation != batch.Generation || original.Leadership != batch.Leadership {
+			// A fresh claim numbers the retained suffix again. Readers cannot
+			// publish using the old owner's sequence or prepared output.
+			entries[index] = PendingWindowBatch{Batch: batch}
+			if index == 0 {
+				n.state.Pending[batch.PipelineId] = batch
+			}
+			return responseMessage{err: n.save()}
 		}
 		return responseMessage{}
 	}
 	if batch.Stage != "transform" {
 		return responseMessage{err: errors.New("expected an extracted batch")}
 	}
+	archive, items, err := n.prepareFullSyncExtract(pc, batch)
+	if err != nil {
+		return responseMessage{err: err}
+	}
 	envelope, err := n.encoder.Envelope(runtimev1alpha1.KindData, batch.PipelineId, batch.Revision, batch)
+	if err != nil {
+		return responseMessage{err: err}
+	}
+	job, _, err := n.stagePublication(iproto.PipelineDataRoute(batch.PipelineId), envelope, pc.Token, batch.Id)
 	if err != nil {
 		return responseMessage{err: err}
 	}
 	entries[index] = PendingWindowBatch{Batch: batch}
 	n.state.Pending[batch.PipelineId] = entries[0].Batch
-	// The window entry and its publication become durable in one save.
-	err = n.batchSaves(true, func() error {
-		return n.persistPublication(iproto.PipelineDataRoute(batch.PipelineId), envelope, pc.Token, batch.Id)
-	})
-	if err != nil {
+	if len(items) > 0 {
+		n.state.FullSync[archive.CommandID] = archive
+	}
+	// Extract output, the window entry, and its publication share one commit.
+	if err := n.saveWith(items...); err != nil {
 		return responseMessage{err: err}
 	}
 	n.waits[batch.Id] = request.reply
+	n.enqueue(job)
 	return responseMessage{}
+}
+
+func windowSequence(ordered bool, control *runtimev1alpha1.PipelineControl, entries []PendingWindowBatch, index int) (uint64, error) {
+	if !ordered {
+		return 0, nil
+	}
+	if index < 0 {
+		index = len(entries)
+	}
+	sequence := control.WindowSequence
+	if index > 0 {
+		previous := entries[index-1].Batch
+		if previous.Generation != control.Generation || previous.Leadership != control.Leadership || previous.WindowSequence == 0 {
+			return 0, errors.New("ordered batch predecessor has not been reserved")
+		}
+		sequence = previous.WindowSequence
+	}
+	if sequence == ^uint64(0) {
+		return 0, errors.New("ordered window sequence exhausted")
+	}
+	return sequence + 1, nil
 }
 
 // handlePreparedBatch returns transformed data to the selector's ordered window.
@@ -140,7 +187,7 @@ func (n *runtimeOwner) handlePreparedBatch(ctx context.Context, envelope *runtim
 	if err := envelope.DecodePayload(batch); err != nil {
 		return err
 	}
-	if !batch.Windowed || batch.Stage != "ready" || batch.PipelineId != envelope.PipelineId || batch.Revision != envelope.Revision || batch.Origin != n.config.GetId() {
+	if !batch.Windowed || batch.WindowSequence != 0 || batch.Stage != "ready" || batch.PipelineId != envelope.PipelineId || batch.Revision != envelope.Revision || batch.Origin != n.config.GetId() {
 		return errors.New("invalid prepared batch identity")
 	}
 	control := iproto.CloneMessage(n.state.Controls[batch.PipelineId])
@@ -158,7 +205,7 @@ func (n *runtimeOwner) handlePreparedBatch(ctx context.Context, envelope *runtim
 	// the events, not where they were read or which run they belong to. The retained batch cannot
 	// change under its ID, so no redelivery can make a body that disagrees with it right.
 	retained := entries[index].Batch
-	if retained.Stage != "transform" || retained.Revision != batch.Revision || retained.Generation != batch.Generation || retained.Leadership != batch.Leadership || !batch.Position.Equal(retained.Position) || batch.FullSyncId != retained.FullSyncId {
+	if retained.Stage != "transform" || retained.WindowSequence != 0 || retained.Revision != batch.Revision || retained.Generation != batch.Generation || retained.Leadership != batch.Leadership || !batch.Position.Equal(retained.Position) || batch.FullSyncId != retained.FullSyncId {
 		return transport.Permanent(errors.New("prepared batch does not match the retained window batch"))
 	}
 	body, err := envelope.Marshal()
@@ -184,6 +231,9 @@ func (n *runtimeOwner) publishWindowHead(_ context.Context, pipeline string) err
 		return nil // The stopped source drains its retained window serially.
 	}
 	head, control := entries[0].Batch, n.state.Controls[pipeline]
+	if head.WindowSequence != 0 {
+		return nil // The target already owns the ordered Load coordination.
+	}
 	if !slices.Contains(current.Pipeline.SelectNodes, n.config.GetId()) || head.Origin != n.config.GetId() ||
 		head.Epoch != control.GetEpoch() || head.Generation != control.GetGeneration() || head.Leadership != control.GetLeadership() {
 		return nil // A new claim must re-admit any retained batch from an older owner.
@@ -262,19 +312,27 @@ func (n *runtimeOwner) enqueueWindow(ctx context.Context, batch *datav1alpha1.Da
 // failWindowBatch fails the source worker's wait for a batch the target gave up
 // on, so the source re-emits the retained window without waiting for its window
 // deadline. Notices from an older generation or leadership, for a batch that is
-// not retained, or arriving when no worker waits are ignored: the retained
-// window and the deadline remain the authority.
-func (n *runtimeOwner) failWindowBatch(c *runtimev1alpha1.PipelineControl) {
+// not retained are ignored. Keep the retained batch ID even if no worker is
+// waiting so a subsequent stop can explain why it is blocked.
+func (n *runtimeOwner) failWindowBatch(ctx context.Context, c *runtimev1alpha1.PipelineControl) error {
 	current := n.state.Controls[c.PipelineId]
 	if !current.GetInitialized() || c.Generation != current.Generation || c.Leadership != current.Leadership {
-		return
+		return nil
 	}
-	if !slices.ContainsFunc(n.state.Windows[c.PipelineId], func(p PendingWindowBatch) bool { return p.Batch.Id == c.BatchId }) {
-		return
+	pending := n.state.Pending[c.PipelineId]
+	if pending.GetId() != c.BatchId && !slices.ContainsFunc(n.state.Windows[c.PipelineId], func(p PendingWindowBatch) bool { return p.Batch.Id == c.BatchId }) {
+		return nil
+	}
+	if n.state.LoadFailureBatch != c.BatchId {
+		n.state.LoadFailureBatch = c.BatchId
+		if err := n.save(); err != nil {
+			return err
+		}
+		n.reportFullSyncLoadFailure(ctx, c.PipelineId)
 	}
 	waiting := n.waits[c.BatchId]
 	if waiting == nil {
-		return
+		return nil
 	}
 	delete(n.waits, c.BatchId)
 	select {
@@ -282,6 +340,7 @@ func (n *runtimeOwner) failWindowBatch(c *runtimev1alpha1.PipelineControl) {
 	default:
 	}
 	slog.Warn("window batch failed on target", slog.String("pipeline_id", c.PipelineId), slog.String("batch_id", c.BatchId))
+	return nil
 }
 
 // releaseForeignWindow releases the local window after another selector takes ownership.

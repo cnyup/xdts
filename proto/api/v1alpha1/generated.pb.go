@@ -2411,18 +2411,19 @@ func (x *Command) GetId() string {
 
 // CommandSpec selects an operation and its node, source, pipeline and arguments.
 type CommandSpec struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Schema        string                 `protobuf:"bytes,1,opt,name=schema,proto3" json:"schema,omitempty"`
-	Table         string                 `protobuf:"bytes,2,opt,name=table,proto3" json:"table,omitempty"`
-	NodeID        string                 `protobuf:"bytes,3,opt,name=nodeID,proto3" json:"nodeID,omitempty"`
-	PipelineID    string                 `protobuf:"bytes,4,opt,name=pipelineID,proto3" json:"pipelineID,omitempty"`
-	SourceID      string                 `protobuf:"bytes,5,opt,name=sourceID,proto3" json:"sourceID,omitempty"`
-	Action        string                 `protobuf:"bytes,6,opt,name=action,proto3" json:"action,omitempty"`
-	Position      *Position              `protobuf:"bytes,7,opt,name=position,proto3" json:"position,omitempty"`
-	KeyColumns    []string               `protobuf:"bytes,8,rep,name=keyColumns,proto3" json:"keyColumns,omitempty"`
-	Keys          []*KeyTuple            `protobuf:"bytes,9,rep,name=keys,proto3" json:"keys,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	Schema             string                 `protobuf:"bytes,1,opt,name=schema,proto3" json:"schema,omitempty"`
+	Table              string                 `protobuf:"bytes,2,opt,name=table,proto3" json:"table,omitempty"`
+	NodeID             string                 `protobuf:"bytes,3,opt,name=nodeID,proto3" json:"nodeID,omitempty"`
+	PipelineID         string                 `protobuf:"bytes,4,opt,name=pipelineID,proto3" json:"pipelineID,omitempty"`
+	SourceID           string                 `protobuf:"bytes,5,opt,name=sourceID,proto3" json:"sourceID,omitempty"`
+	Action             string                 `protobuf:"bytes,6,opt,name=action,proto3" json:"action,omitempty"`
+	Position           *Position              `protobuf:"bytes,7,opt,name=position,proto3" json:"position,omitempty"`
+	KeyColumns         []string               `protobuf:"bytes,8,rep,name=keyColumns,proto3" json:"keyColumns,omitempty"`
+	Keys               []*KeyTuple            `protobuf:"bytes,9,rep,name=keys,proto3" json:"keys,omitempty"`
+	FullSyncCompletion string                 `protobuf:"bytes,10,opt,name=fullSyncCompletion,proto3" json:"fullSyncCompletion,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *CommandSpec) Reset() {
@@ -2516,6 +2517,13 @@ func (x *CommandSpec) GetKeys() []*KeyTuple {
 		return x.Keys
 	}
 	return nil
+}
+
+func (x *CommandSpec) GetFullSyncCompletion() string {
+	if x != nil {
+		return x.FullSyncCompletion
+	}
+	return ""
 }
 
 // KeyTuple holds the values of one key, in the order of the key columns of the command.
@@ -3340,6 +3348,10 @@ type FullSyncProgress struct {
 	TotalBatches     uint64                 `protobuf:"varint,6,opt,name=totalBatches,proto3" json:"totalBatches,omitempty"`
 	CompletedBatches uint64                 `protobuf:"varint,7,opt,name=completedBatches,proto3" json:"completedBatches,omitempty"`
 	EstimatedRows    uint64                 `protobuf:"varint,8,opt,name=estimatedRows,proto3" json:"estimatedRows,omitempty"`
+	ReplayGoal       string                 `protobuf:"bytes,9,opt,name=replayGoal,proto3" json:"replayGoal,omitempty"`
+	ReplayRead       *Position              `protobuf:"bytes,10,opt,name=replayRead,proto3" json:"replayRead,omitempty"`
+	ReplayApplied    *Position              `protobuf:"bytes,11,opt,name=replayApplied,proto3" json:"replayApplied,omitempty"`
+	BlockingBatchId  string                 `protobuf:"bytes,12,opt,name=blockingBatchId,proto3" json:"blockingBatchId,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -3428,6 +3440,34 @@ func (x *FullSyncProgress) GetEstimatedRows() uint64 {
 		return x.EstimatedRows
 	}
 	return 0
+}
+
+func (x *FullSyncProgress) GetReplayGoal() string {
+	if x != nil {
+		return x.ReplayGoal
+	}
+	return ""
+}
+
+func (x *FullSyncProgress) GetReplayRead() *Position {
+	if x != nil {
+		return x.ReplayRead
+	}
+	return nil
+}
+
+func (x *FullSyncProgress) GetReplayApplied() *Position {
+	if x != nil {
+		return x.ReplayApplied
+	}
+	return nil
+}
+
+func (x *FullSyncProgress) GetBlockingBatchId() string {
+	if x != nil {
+		return x.BlockingBatchId
+	}
+	return ""
 }
 
 // TableMetadata identifies a table by schema and name.
@@ -5125,7 +5165,7 @@ const file_proto_api_v1alpha1_generated_proto_rawDesc = "" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x12A\n" +
 	"\x04spec\x18\x03 \x01(\v2-.xdts.io.mysql.proto.api.v1alpha1.CommandSpecR\x04spec\x12G\n" +
 	"\x06status\x18\x04 \x01(\v2/.xdts.io.mysql.proto.api.v1alpha1.CommandStatusR\x06status\x12\x14\n" +
-	"\x02id\x18\x05 \x01(\tB\x04\x88\xb5\x18\x01R\x02id\"\xe7\x02\n" +
+	"\x02id\x18\x05 \x01(\tB\x04\x88\xb5\x18\x01R\x02id\"\x9d\x03\n" +
 	"\vCommandSpec\x12\x1c\n" +
 	"\x06schema\x18\x01 \x01(\tB\x04\x88\xb5\x18\x01R\x06schema\x12\x1a\n" +
 	"\x05table\x18\x02 \x01(\tB\x04\x88\xb5\x18\x01R\x05table\x12\x16\n" +
@@ -5139,7 +5179,9 @@ const file_proto_api_v1alpha1_generated_proto_rawDesc = "" +
 	"\n" +
 	"keyColumns\x18\b \x03(\tB\x04\x88\xb5\x18\x01R\n" +
 	"keyColumns\x12D\n" +
-	"\x04keys\x18\t \x03(\v2*.xdts.io.mysql.proto.api.v1alpha1.KeyTupleB\x04\x88\xb5\x18\x01R\x04keys\"\"\n" +
+	"\x04keys\x18\t \x03(\v2*.xdts.io.mysql.proto.api.v1alpha1.KeyTupleB\x04\x88\xb5\x18\x01R\x04keys\x124\n" +
+	"\x12fullSyncCompletion\x18\n" +
+	" \x01(\tB\x04\x88\xb5\x18\x01R\x12fullSyncCompletion\"\"\n" +
 	"\bKeyTuple\x12\x16\n" +
 	"\x06values\x18\x01 \x03(\tR\x06values\"\xc5\x01\n" +
 	"\vCommandList\x12\x1e\n" +
@@ -5215,7 +5257,7 @@ const file_proto_api_v1alpha1_generated_proto_rawDesc = "" +
 	"\x0eMetadataResult\x12\x1e\n" +
 	"\aschemas\x18\x01 \x03(\tB\x04\x88\xb5\x18\x01R\aschemas\x12M\n" +
 	"\x06tables\x18\x02 \x03(\v2/.xdts.io.mysql.proto.api.v1alpha1.TableMetadataB\x04\x88\xb5\x18\x01R\x06tables\x12P\n" +
-	"\acolumns\x18\x03 \x03(\v20.xdts.io.mysql.proto.api.v1alpha1.ColumnMetadataB\x04\x88\xb5\x18\x01R\acolumns\"\x92\x02\n" +
+	"\acolumns\x18\x03 \x03(\v20.xdts.io.mysql.proto.api.v1alpha1.ColumnMetadataB\x04\x88\xb5\x18\x01R\acolumns\"\x92\x04\n" +
 	"\x10FullSyncProgress\x12\x18\n" +
 	"\aattempt\x18\x01 \x01(\x04R\aattempt\x12\x14\n" +
 	"\x05stage\x18\x02 \x01(\tR\x05stage\x12\x16\n" +
@@ -5226,7 +5268,16 @@ const file_proto_api_v1alpha1_generated_proto_rawDesc = "" +
 	"loadedRows\x12\"\n" +
 	"\ftotalBatches\x18\x06 \x01(\x04R\ftotalBatches\x12*\n" +
 	"\x10completedBatches\x18\a \x01(\x04R\x10completedBatches\x12$\n" +
-	"\restimatedRows\x18\b \x01(\x04R\restimatedRows\";\n" +
+	"\restimatedRows\x18\b \x01(\x04R\restimatedRows\x12$\n" +
+	"\n" +
+	"replayGoal\x18\t \x01(\tB\x04\x88\xb5\x18\x01R\n" +
+	"replayGoal\x12P\n" +
+	"\n" +
+	"replayRead\x18\n" +
+	" \x01(\v2*.xdts.io.mysql.proto.api.v1alpha1.PositionB\x04\x88\xb5\x18\x01R\n" +
+	"replayRead\x12V\n" +
+	"\rreplayApplied\x18\v \x01(\v2*.xdts.io.mysql.proto.api.v1alpha1.PositionB\x04\x88\xb5\x18\x01R\rreplayApplied\x12.\n" +
+	"\x0fblockingBatchId\x18\f \x01(\tB\x04\x88\xb5\x18\x01R\x0fblockingBatchId\";\n" +
 	"\rTableMetadata\x12\x16\n" +
 	"\x06schema\x18\x01 \x01(\tR\x06schema\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\"|\n" +
@@ -5492,28 +5543,30 @@ var file_proto_api_v1alpha1_generated_proto_depIdxs = []int32{
 	38, // 50: xdts.io.mysql.proto.api.v1alpha1.PipelineParametersSpec.startPosition:type_name -> xdts.io.mysql.proto.api.v1alpha1.Position
 	42, // 51: xdts.io.mysql.proto.api.v1alpha1.MetadataResult.tables:type_name -> xdts.io.mysql.proto.api.v1alpha1.TableMetadata
 	43, // 52: xdts.io.mysql.proto.api.v1alpha1.MetadataResult.columns:type_name -> xdts.io.mysql.proto.api.v1alpha1.ColumnMetadata
-	45, // 53: xdts.io.mysql.proto.api.v1alpha1.NotificationReceiver.spec:type_name -> xdts.io.mysql.proto.api.v1alpha1.NotificationReceiverSpec
-	46, // 54: xdts.io.mysql.proto.api.v1alpha1.NotificationReceiver.status:type_name -> xdts.io.mysql.proto.api.v1alpha1.NotificationReceiverStatus
-	66, // 55: xdts.io.mysql.proto.api.v1alpha1.NotificationReceiverList.metadata:type_name -> xdts.io.mysql.proto.meta.v1.ListMeta
-	44, // 56: xdts.io.mysql.proto.api.v1alpha1.NotificationReceiverList.items:type_name -> xdts.io.mysql.proto.api.v1alpha1.NotificationReceiver
-	49, // 57: xdts.io.mysql.proto.api.v1alpha1.Script.spec:type_name -> xdts.io.mysql.proto.api.v1alpha1.ScriptSpec
-	66, // 58: xdts.io.mysql.proto.api.v1alpha1.ScriptList.metadata:type_name -> xdts.io.mysql.proto.meta.v1.ListMeta
-	48, // 59: xdts.io.mysql.proto.api.v1alpha1.ScriptList.items:type_name -> xdts.io.mysql.proto.api.v1alpha1.Script
-	68, // 60: xdts.io.mysql.proto.api.v1alpha1.MetricTotalsResponse.metrics:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.Metric
-	67, // 61: xdts.io.mysql.proto.api.v1alpha1.MetricTotalsResponse.since:type_name -> google.protobuf.Timestamp
-	57, // 62: xdts.io.mysql.proto.api.v1alpha1.NotificationConfigurationSpec.receivers:type_name -> xdts.io.mysql.proto.api.v1alpha1.NotificationDestination
-	58, // 63: xdts.io.mysql.proto.api.v1alpha1.NotificationConfigurationStatus.receivers:type_name -> xdts.io.mysql.proto.api.v1alpha1.NotificationDestinationStatus
-	59, // 64: xdts.io.mysql.proto.api.v1alpha1.NotificationConfiguration.spec:type_name -> xdts.io.mysql.proto.api.v1alpha1.NotificationConfigurationSpec
-	60, // 65: xdts.io.mysql.proto.api.v1alpha1.NotificationConfiguration.status:type_name -> xdts.io.mysql.proto.api.v1alpha1.NotificationConfigurationStatus
-	67, // 66: xdts.io.mysql.proto.api.v1alpha1.AlarmNotificationSpec.at:type_name -> google.protobuf.Timestamp
-	62, // 67: xdts.io.mysql.proto.api.v1alpha1.AlarmNotification.spec:type_name -> xdts.io.mysql.proto.api.v1alpha1.AlarmNotificationSpec
-	69, // 68: xdts.io.mysql.proto.api.v1alpha1.omit_empty:extendee -> google.protobuf.FieldOptions
-	69, // 69: xdts.io.mysql.proto.api.v1alpha1.raw_json:extendee -> google.protobuf.FieldOptions
-	70, // [70:70] is the sub-list for method output_type
-	70, // [70:70] is the sub-list for method input_type
-	70, // [70:70] is the sub-list for extension type_name
-	68, // [68:70] is the sub-list for extension extendee
-	0,  // [0:68] is the sub-list for field type_name
+	38, // 53: xdts.io.mysql.proto.api.v1alpha1.FullSyncProgress.replayRead:type_name -> xdts.io.mysql.proto.api.v1alpha1.Position
+	38, // 54: xdts.io.mysql.proto.api.v1alpha1.FullSyncProgress.replayApplied:type_name -> xdts.io.mysql.proto.api.v1alpha1.Position
+	45, // 55: xdts.io.mysql.proto.api.v1alpha1.NotificationReceiver.spec:type_name -> xdts.io.mysql.proto.api.v1alpha1.NotificationReceiverSpec
+	46, // 56: xdts.io.mysql.proto.api.v1alpha1.NotificationReceiver.status:type_name -> xdts.io.mysql.proto.api.v1alpha1.NotificationReceiverStatus
+	66, // 57: xdts.io.mysql.proto.api.v1alpha1.NotificationReceiverList.metadata:type_name -> xdts.io.mysql.proto.meta.v1.ListMeta
+	44, // 58: xdts.io.mysql.proto.api.v1alpha1.NotificationReceiverList.items:type_name -> xdts.io.mysql.proto.api.v1alpha1.NotificationReceiver
+	49, // 59: xdts.io.mysql.proto.api.v1alpha1.Script.spec:type_name -> xdts.io.mysql.proto.api.v1alpha1.ScriptSpec
+	66, // 60: xdts.io.mysql.proto.api.v1alpha1.ScriptList.metadata:type_name -> xdts.io.mysql.proto.meta.v1.ListMeta
+	48, // 61: xdts.io.mysql.proto.api.v1alpha1.ScriptList.items:type_name -> xdts.io.mysql.proto.api.v1alpha1.Script
+	68, // 62: xdts.io.mysql.proto.api.v1alpha1.MetricTotalsResponse.metrics:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.Metric
+	67, // 63: xdts.io.mysql.proto.api.v1alpha1.MetricTotalsResponse.since:type_name -> google.protobuf.Timestamp
+	57, // 64: xdts.io.mysql.proto.api.v1alpha1.NotificationConfigurationSpec.receivers:type_name -> xdts.io.mysql.proto.api.v1alpha1.NotificationDestination
+	58, // 65: xdts.io.mysql.proto.api.v1alpha1.NotificationConfigurationStatus.receivers:type_name -> xdts.io.mysql.proto.api.v1alpha1.NotificationDestinationStatus
+	59, // 66: xdts.io.mysql.proto.api.v1alpha1.NotificationConfiguration.spec:type_name -> xdts.io.mysql.proto.api.v1alpha1.NotificationConfigurationSpec
+	60, // 67: xdts.io.mysql.proto.api.v1alpha1.NotificationConfiguration.status:type_name -> xdts.io.mysql.proto.api.v1alpha1.NotificationConfigurationStatus
+	67, // 68: xdts.io.mysql.proto.api.v1alpha1.AlarmNotificationSpec.at:type_name -> google.protobuf.Timestamp
+	62, // 69: xdts.io.mysql.proto.api.v1alpha1.AlarmNotification.spec:type_name -> xdts.io.mysql.proto.api.v1alpha1.AlarmNotificationSpec
+	69, // 70: xdts.io.mysql.proto.api.v1alpha1.omit_empty:extendee -> google.protobuf.FieldOptions
+	69, // 71: xdts.io.mysql.proto.api.v1alpha1.raw_json:extendee -> google.protobuf.FieldOptions
+	72, // [72:72] is the sub-list for method output_type
+	72, // [72:72] is the sub-list for method input_type
+	72, // [72:72] is the sub-list for extension type_name
+	70, // [70:72] is the sub-list for extension extendee
+	0,  // [0:70] is the sub-list for field type_name
 }
 
 func init() { file_proto_api_v1alpha1_generated_proto_init() }

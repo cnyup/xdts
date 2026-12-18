@@ -22,6 +22,11 @@ message NodeStatus {
   // position_at is when position last changed. The Manager sets it when it takes the report in, and
   // what a Node puts here is ignored.
   google.protobuf.Timestamp position_at = 11;
+  // Configuration fields are set by the Manager for CONFIGURATION observations.
+  uint64 config_revision = 12;
+  string blocking_batch_id = 13;
+  uint64 applied_config_revision = 14;
+  uint64 desired_config_revision = 15;
 }
 
 message Metric {

@@ -104,8 +104,20 @@ func (m *Manager) peerPrincipal(id string) p2p.Principal {
 		return principal
 	}
 	principal.Relay = true
+	requiresCompatible := make(map[string]bool)
+	if !supportsTargetOrder(m.state.Snapshot.Nodes[index]) {
+		for _, pipeline := range m.state.Snapshot.Pipelines {
+			if !slices.Contains(pipeline.SelectNodes, id) && !slices.Contains(pipeline.LoadNodes, id) {
+				continue
+			}
+			archive := m.configurationAt(pipeline.Id, m.state.Snapshot.Revision)
+			if archive.GetConfig().GetTargetOrdered() {
+				requiresCompatible[pipeline.Id] = true
+			}
+		}
+	}
 	add := func(pipeline *corev1alpha1.Pipeline) {
-		if pipeline == nil {
+		if pipeline == nil || requiresCompatible[pipeline.Id] {
 			return
 		}
 		selecting, loading := slices.Contains(pipeline.SelectNodes, id), slices.Contains(pipeline.LoadNodes, id)

@@ -71,6 +71,22 @@ export function PipelineInspector({ row }: { row: PipelineView }) {
       </div>
       {row.message && <p className="form-error">{row.message}</p>}
       {row.sync && activeCommand(row.sync) && <FullSyncProgress command={row.sync} />}
+      {row.configuration.length > 0 && (
+        <section className="pipeline-configuration" aria-label="节点配置进度">
+          <strong>节点配置进度</strong>
+          <ul>
+            {row.configuration.map((status) => (
+              <li key={status.node_id}>
+                <span>{referenceLabel(snapshot, 'nodes', status.node_id)}</span>
+                <Badge value={status.status} />
+                <small>期望版本 {status.desired_config_revision || '—'} · 已应用 {status.applied_config_revision || '—'}</small>
+                {status.message && status.message !== row.message && <small>{status.message}</small>}
+                {status.blocking_batch_id && <small>阻塞批次 <code className="mono wrap">{status.blocking_batch_id}</code></small>}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       <div className="inspection-links">
         {(['metrics', 'logs', 'positions', 'commands', 'consistency_checks', 'fullsync'] as const).map(
           (page, i) =>

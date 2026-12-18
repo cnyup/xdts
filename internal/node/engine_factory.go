@@ -7,9 +7,8 @@ import (
 	runtimev1alpha1 "xdts.io/mysql/proto/runtime/v1alpha1"
 )
 
-// engineFactory makes the engines that transform and load the batches of a pipeline. What the load
-// stage keeps of a batch, its receipts, intents and DDL journals, belongs in the node-local store,
-// never in a business schema, and is deleted once the checkpoint of the pipeline has passed the batch.
+// engineFactory makes the engines that transform and load a pipeline's batches.
+// Retention deletes local load records once the pipeline checkpoint passes them.
 // The checkpoint is ordered as the node orders it everywhere else, see positionAtLeast.
 func engineFactory(persistence store.Interface) func(*runtimev1alpha1.PipelineConfig) (stagetask.Processor, error) {
 	retention := engine.NewRetention(persistence, positionAtLeast)

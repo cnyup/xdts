@@ -37,6 +37,23 @@ func (c *Config) parsePropertyBool(value string) (bool, error) {
 // datasource. It is prepared before SQL or binlog connections consume it.
 type Config struct{ *gomysql.Config }
 
+// AtomicReceiptSchemaProperty names the optional InnoDB receipt schema.
+const AtomicReceiptSchemaProperty = "atomic_receipt_schema"
+
+// AtomicReceiptGCProperty enables collection of acknowledged incremental receipts.
+const AtomicReceiptGCProperty = "atomic_receipt_gc"
+
+// AtomicCommandReceiptGCProperty enables collection of snapshot and key command receipts.
+const AtomicCommandReceiptGCProperty = "atomic_receipt_command_gc"
+
+func AtomicReceiptGCEnabled(source *corev1alpha1.DataSource) bool {
+	return source.GetProperties()[AtomicReceiptGCProperty] == "true"
+}
+
+func AtomicCommandReceiptGCEnabled(source *corev1alpha1.DataSource) bool {
+	return AtomicReceiptGCEnabled(source) && source.GetProperties()[AtomicCommandReceiptGCProperty] == "true"
+}
+
 func (c *Config) configure(source *corev1alpha1.DataSource) error {
 	port := source.Port
 	if port == 0 {
@@ -59,6 +76,20 @@ func (c *Config) configure(source *corev1alpha1.DataSource) error {
 	}
 	for key, value := range source.Properties {
 		switch key {
+		case AtomicReceiptSchemaProperty:
+			if !metav1.ValidIdentifier(value) || len(value) > 64 || value != strings.ToLower(value) {
+				return errors.New("atomic_receipt_schema requires a lowercase MySQL schema name")
+			}
+		case AtomicReceiptGCProperty:
+			enabled, err := c.parsePropertyBool(value)
+			if err != nil || enabled && source.Properties[AtomicReceiptSchemaProperty] == "" {
+				return errors.New("atomic_receipt_gc must be true or false and requires atomic_receipt_schema when enabled")
+			}
+		case AtomicCommandReceiptGCProperty:
+			enabled, err := c.parsePropertyBool(value)
+			if err != nil || enabled && !AtomicReceiptGCEnabled(source) {
+				return errors.New("atomic_receipt_command_gc must be true or false and requires atomic_receipt_gc when enabled")
+			}
 		case "timeout", "readTimeout", "writeTimeout":
 			duration, err := c.parsePropertyDuration(value)
 			if err != nil {

@@ -2,8 +2,6 @@ package node
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"log/slog"
 	"slices"
@@ -52,6 +50,11 @@ type FullSyncManifest struct {
 	Fingerprint string                            `json:"fingerprint,omitempty"`
 	Cursor      *engine.SegmentCursor             `json:"cursor,omitempty"`
 	Progress    *runtimev1alpha1.FullSyncProgress `json:"progress"`
+	// SnapshotGeneration stays with a resumable scan when its selector lease changes.
+	SnapshotGeneration uint64 `json:"snapshot_generation,omitempty"`
+	// ReplayResume records whether this bounded replay durably admits its batches.
+	ReplayResume bool                `json:"replay_resume,omitempty"`
+	Admissions   []FullSyncAdmission `json:"admissions,omitempty"`
 }
 
 func (n *runtimeOwner) validateFullSyncState() error {
@@ -61,6 +64,12 @@ func (n *runtimeOwner) validateFullSyncState() error {
 		progress := iproto.CloneMessage(state.Progress)
 		if !exists || !assigned || id != state.CommandID || cmd.PipelineId != state.PipelineID || !isFullSync(cmd.Action) || cmd.Status != "running" || !metav1.ValidID(state.AttemptID) || progress.Attempt == 0 || progress.TotalBatches > maxFullSyncBatches || progress.CompletedBatches > progress.TotalBatches || progress.LoadedRows > progress.ScannedRows || state.Epoch != pc.Pipeline.Parameters.PositionEpoch {
 			return errors.New("invalid persisted full sync ownership or progress")
+		}
+		if err := state.validateAdmissions(cmd, pc); err != nil {
+			return err
+		}
+		if progress.Stage == "REPLAYING" && cmd.FullSyncCompletion != "" && validFullSyncReplay(state) {
+			continue
 		}
 		if progress.Stage != "STREAMING" {
 			return errors.New("invalid persisted full sync stage")
@@ -98,21 +107,33 @@ func (n *runtimeOwner) handleFullSyncRequest(ctx context.Context, request reques
 			err = errors.New("full sync scan attempt exhausted")
 			break
 		}
-		// The batch a predecessor left in flight is dropped: the new attempt
-		// publishes different batch IDs and would otherwise be refused.
+		// Retire the predecessor's fenced publications. A resumable scan keeps
+		// its separately saved admissions and dispatches them under the new claim.
 		n.discardFullSyncBatch(cmd.PipelineId, id)
 		attempt := state.Progress.Attempt + 1
-		if n.acceptsRevision(cmd.PipelineId, state.Revision) && state.resumable(exists, id, cmd.PipelineId, state.Revision, pc.Pipeline.Parameters.PositionEpoch) {
-			// The baseline, fingerprint, cursor and counters stay; only the
-			// attempt identity changes, because batch IDs are per attempt.
+		var released []store.Item
+		if state.Progress.GetStage() == "REPLAYING" {
+			if cmd.FullSyncCompletion == "" || !n.acceptsRevision(cmd.PipelineId, state.Revision) || !validFullSyncReplay(state) {
+				err = errors.New("persisted full sync replay cannot resume under the current configuration")
+				break
+			}
+			state.Progress.Attempt = attempt
+			state.Progress.ReplayRead = state.Progress.ReplayApplied.DeepCopy()
+			if len(state.Admissions) != 0 {
+				state.Progress.ReplayRead = state.Admissions[len(state.Admissions)-1].ReplayPosition.DeepCopy()
+			}
+			state.Progress.BlockingBatchId = ""
+		} else if n.acceptsRevision(cmd.PipelineId, state.Revision) && state.resumable(exists, id, cmd.PipelineId, state.Revision, pc.Pipeline.Parameters.PositionEpoch) {
+			// Unread rows get fresh batch IDs after the retained admissions drain.
 			state.AttemptID = metav1.NewID()
 			state.Progress.Attempt = attempt
 			state.Progress.Stage = "STREAMING"
 		} else {
-			state = FullSyncManifest{CommandID: id, PipelineID: cmd.PipelineId, AttemptID: metav1.NewID(), Revision: n.state.Config.Revision, Epoch: pc.Pipeline.Parameters.PositionEpoch, Progress: &runtimev1alpha1.FullSyncProgress{Stage: "STREAMING", Attempt: attempt}}
+			released = state.releaseAdmissions()
+			state = FullSyncManifest{CommandID: id, PipelineID: cmd.PipelineId, AttemptID: metav1.NewID(), Revision: n.state.Config.Revision, Epoch: pc.Pipeline.Parameters.PositionEpoch, SnapshotGeneration: state.SnapshotGeneration, Progress: &runtimev1alpha1.FullSyncProgress{Stage: "STREAMING", Attempt: attempt}}
 		}
 		n.state.FullSync[id] = state
-		err = n.save()
+		err = n.saveWith(released...)
 	case "full-sync-restart":
 		if !exists || state.Progress.Stage != "STREAMING" || state.AttemptID != request.fullSync.AttemptID {
 			err = errors.New("full sync scan attempt was superseded")
@@ -122,9 +143,10 @@ func (n *runtimeOwner) handleFullSyncRequest(ctx context.Context, request reques
 		// and let the next attempt start a new one. Rows already loaded stay
 		// valid under UPSERT.
 		n.discardFullSyncBatch(cmd.PipelineId, id)
-		state = FullSyncManifest{CommandID: id, PipelineID: cmd.PipelineId, AttemptID: state.AttemptID, Revision: state.Revision, Epoch: state.Epoch, Progress: &runtimev1alpha1.FullSyncProgress{Stage: "STREAMING", Attempt: state.Progress.Attempt}}
+		released := state.releaseAdmissions()
+		state = FullSyncManifest{CommandID: id, PipelineID: cmd.PipelineId, AttemptID: state.AttemptID, Revision: state.Revision, Epoch: state.Epoch, SnapshotGeneration: state.SnapshotGeneration, Progress: &runtimev1alpha1.FullSyncProgress{Stage: "STREAMING", Attempt: state.Progress.Attempt}}
 		n.state.FullSync[id] = state
-		err = n.save()
+		err = n.saveWith(released...)
 	case "full-sync-started":
 		if !exists || state.Progress.Stage != "STREAMING" || state.AttemptID != request.fullSync.AttemptID {
 			err = errors.New("full sync scan attempt was superseded")
@@ -136,7 +158,7 @@ func (n *runtimeOwner) handleFullSyncRequest(ctx context.Context, request reques
 		}
 		if state.Position.GetFile() != "" || state.Position.GetGtid() != "" {
 			// A resumed job keeps the baseline of its first run.
-			if !state.Position.Equal(request.fullSync.Position) || state.Fingerprint != request.fullSync.Fingerprint {
+			if !state.Position.Equal(request.fullSync.Position) || state.Fingerprint != request.fullSync.Fingerprint || state.SnapshotGeneration != request.fullSync.SnapshotGeneration {
 				err = errors.New("full sync baseline does not match the saved job")
 			}
 			break
@@ -147,9 +169,15 @@ func (n *runtimeOwner) handleFullSyncRequest(ctx context.Context, request reques
 		}
 		state.Position = iproto.CloneMessage(request.fullSync.Position)
 		state.Fingerprint = request.fullSync.Fingerprint
+		state.SnapshotGeneration = request.fullSync.SnapshotGeneration
 		state.Progress.EstimatedRows = request.fullSync.Progress.EstimatedRows
 		n.state.FullSync[id] = state
 		err = n.save()
+	case "full-sync-admit":
+		err = n.admitFullSyncBatch(request, cmd, pc, state)
+		if err == nil {
+			state = n.state.FullSync[id]
+		}
 	case "full-sync-emitted":
 		if !exists || state.Progress.Stage != "STREAMING" || state.AttemptID != request.fullSync.AttemptID {
 			err = errors.New("full sync scan attempt was superseded")
@@ -167,15 +195,27 @@ func (n *runtimeOwner) handleFullSyncRequest(ctx context.Context, request reques
 			break
 		}
 		rows := request.fullSync.Progress.ScannedRows
+		cursor := request.fullSync.Cursor
+		var released []store.Item
+		if state.SnapshotGeneration != 0 {
+			if len(state.Admissions) == 0 || state.Admissions[0].BatchID != request.fullSyncBatchID || n.pendingBatch(request.fullSyncBatchID) {
+				err = errors.New("full sync commit does not match the oldest admission")
+				break
+			}
+			admission := state.Admissions[0]
+			rows, cursor = admission.Rows, admission.Cursor
+			state.Admissions = state.Admissions[1:]
+			released = []store.Item{discardFullSyncAdmission(id, admission.BatchID)}
+		}
 		if state.Progress.TotalBatches >= maxFullSyncBatches || rows > ^uint64(0)-state.Progress.ScannedRows {
 			err = errors.New("full sync exceeds one million batch limit")
 			break
 		}
-		if !validSegmentAdvance(state.Cursor, request.fullSync.Cursor) {
+		if !validSegmentAdvance(state.Cursor, cursor) {
 			err = errors.New("full sync cursor did not advance in order")
 			break
 		}
-		state.Cursor = request.fullSync.Cursor.DeepCopy()
+		state.Cursor = cursor.DeepCopy()
 		// Streaming scans and loads in lockstep: a batch counts as scanned and
 		// loaded together once the target has committed it.
 		state.Progress.TotalBatches++
@@ -183,7 +223,7 @@ func (n *runtimeOwner) handleFullSyncRequest(ctx context.Context, request reques
 		state.Progress.ScannedRows += rows
 		state.Progress.LoadedRows += rows
 		n.state.FullSync[id] = state
-		err = n.save()
+		err = n.saveWith(released...)
 	case "full-sync-progress":
 		if !exists || state.AttemptID != request.fullSync.AttemptID {
 			err = errors.New("full sync scan attempt was superseded")
@@ -204,42 +244,104 @@ func (n *runtimeOwner) handleFullSyncRequest(ctx context.Context, request reques
 		state.Position = request.fullSync.Position.DeepCopy()
 		n.state.FullSync[id] = state
 		err = n.save()
+	case "full-sync-replay-start", "full-sync-replay-read", "full-sync-replay-applied":
+		if !exists || cmd.FullSyncCompletion == "" || state.AttemptID != request.fullSync.AttemptID || (request.kind == "full-sync-replay-start" && len(state.Admissions) != 0) {
+			err = errors.New("full sync replay was superseded")
+			break
+		}
+		var released []store.Item
+		switch request.kind {
+		case "full-sync-replay-start":
+			state.ReplayResume = request.control.GetInitialized() && request.control.GetGeneration() != 0 && fullSyncReplayReceipts(pc)
+		case "full-sync-replay-read":
+			if state.ReplayResume {
+				err = errors.New("full sync replay position must be saved with its batch")
+			}
+		case "full-sync-replay-applied":
+			if state.ReplayResume {
+				current := n.state.Controls[cmd.PipelineId]
+				if !current.GetInitialized() || current.GetGeneration() != request.control.GetGeneration() || current.GetLeadership() != request.control.GetLeadership() || current.GetEpoch() != request.control.GetEpoch() || len(state.Admissions) == 0 {
+					err = errors.New("full sync replay has no active admission to commit")
+					break
+				}
+				admission := state.Admissions[0]
+				if admission.BatchID != request.fullSyncBatchID || !admission.Extracted || !admission.ReplayPosition.Equal(request.fullSync.Position) || n.pendingBatch(admission.BatchID) {
+					err = errors.New("full sync replay commit does not match the oldest admission")
+					break
+				}
+				state.Admissions = state.Admissions[1:]
+				released = []store.Item{discardFullSyncAdmission(id, admission.BatchID)}
+			}
+		}
+		if err != nil {
+			break
+		}
+		if err = updateFullSyncReplay(&state, request.kind, request.fullSync); err == nil {
+			n.state.FullSync[id] = state
+			err = n.saveWith(released...)
+		}
 	case "full-sync-finish":
-		if !exists || state.Progress.Stage != "STREAMING" || state.Progress.CompletedBatches != state.Progress.TotalBatches || state.Progress.LoadedRows != state.Progress.ScannedRows || !n.state.Positions[cmd.PipelineId].Equal(state.Position) {
+		if !exists || state.AttemptID != request.fullSync.AttemptID || !snapshotFullyLoaded(state.Progress) || len(state.Admissions) != 0 {
 			err = errors.New("full sync is not fully committed")
 			break
 		}
-		if request.fullSync.High != "" {
-			state.High = request.fullSync.High
+		bounded := cmd.FullSyncCompletion != ""
+		position := state.Position
+		if bounded {
+			position = state.Progress.ReplayApplied
+			if state.Progress.Stage != "REPLAYING" || !validFullSyncReplay(state) || !positionAtLeast(position, &corev1alpha1.Position{Gtid: state.High}) {
+				err = errors.New("full sync replay has not committed through the recorded GTID")
+				break
+			}
+		} else if state.Progress.Stage != "STREAMING" {
+			err = errors.New("full sync scan is incomplete")
+			break
+		}
+		if !n.state.Positions[cmd.PipelineId].Equal(position) {
+			err = errors.New("full sync checkpoint has not been committed")
+			break
+		}
+		job, stageErr := n.stageReceiptJobDone(pc, cmd.Id, request.control)
+		if stageErr != nil {
+			err = stageErr
+			break
 		}
 		state.Progress.Stage = "COMPLETED"
+		state.Progress.BlockingBatchId = ""
 		cmd.Status = "completed"
-		cmd.Position = iproto.CloneMessage(state.Position)
+		cmd.Position = iproto.CloneMessage(position)
 		cmd.Message = "full sync completed; start channel to continue from snapshot binlog position"
+		if bounded {
+			cmd.Message = "full sync completed through the recorded GTID high water mark"
+		}
 		cmd.CompletedAt = metav1.Timestamp(time.Now().UTC())
 		delete(n.state.FullSync, id)
-		if state.High != "" {
-			n.state.ReplayWindows[cmd.PipelineId] = state.High
+		if !bounded && request.fullSync.High != "" {
+			n.state.ReplayWindows[cmd.PipelineId] = request.fullSync.High
 		} else {
 			delete(n.state.ReplayWindows, cmd.PipelineId)
 		}
 		cmd.FullSync = state.Progress
 		n.state.Commands[id] = iproto.CloneMessage(cmd)
-		err = n.save()
+		err = n.saveReceiptJobDone(job)
 	case "full-sync-failed":
+		blocked := n.fullSyncBlockingBatch(cmd)
 		n.discardFullSyncBatch(cmd.PipelineId, id)
 		if state.Progress == nil {
 			state.Progress = &runtimev1alpha1.FullSyncProgress{}
 		}
 		state.Progress.Stage = "FAILED"
 		state.Progress.Attempt = max(1, state.Progress.Attempt)
+		if state.Progress.ReplayGoal != "" {
+			state.Progress.BlockingBatchId = blocked
+		}
 		cmd.Status = "failed"
 		cmd.Message = request.command.Message
 		cmd.CompletedAt = metav1.Timestamp(time.Now().UTC())
 		cmd.FullSync = state.Progress
 		n.state.Commands[id] = iproto.CloneMessage(cmd)
 		delete(n.state.FullSync, id)
-		err = n.save()
+		err = n.saveWith(state.releaseAdmissions()...)
 	case "full-sync-retry":
 		if cmd.Message != request.command.Message {
 			slog.Warn("full sync retry scheduled", slog.String("command_id", id), slog.String("pipeline_id", cmd.PipelineId), slog.String("reason", request.command.Message))
@@ -253,10 +355,13 @@ func (n *runtimeOwner) handleFullSyncRequest(ctx context.Context, request reques
 	if err == nil {
 		if cmd.Status == "running" {
 			progress := iproto.CloneMessage(state.Progress)
+			if progress.Stage == "REPLAYING" {
+				progress.BlockingBatchId = n.fullSyncBlockingBatch(cmd)
+			}
 			cmd.FullSync = progress
 			n.state.Commands[id] = iproto.CloneMessage(cmd)
 		}
-		if cmd.Status != "running" || request.kind == "full-sync-begin" || request.kind == "full-sync-started" || time.Since(state.ReportedAt) >= time.Second {
+		if cmd.Status != "running" || request.kind == "full-sync-begin" || request.kind == "full-sync-started" || request.kind == "full-sync-replay-start" || time.Since(state.ReportedAt) >= time.Second {
 			state.ReportedAt = time.Now().UTC()
 			if _, active := n.state.FullSync[id]; active {
 				n.state.FullSync[id] = state
@@ -321,7 +426,7 @@ func (n *runtimeOwner) startFullSync(ctx context.Context, cmd *runtimev1alpha1.C
 		failures, waiting := 0, 0
 		for workerCtx.Err() == nil {
 			var err error
-			batchesBefore := n.submit(workerCtx, requestMessage{kind: "full-sync-lookup", command: cmd}).fullSync.Progress.GetTotalBatches()
+			before := n.submit(workerCtx, requestMessage{kind: "full-sync-lookup", command: cmd}).fullSync.Progress
 			if !found {
 				err = errors.New("full sync pipeline is unavailable")
 			} else if leasing, ok := n.bus.(transport.LeaseBus); ok {
@@ -337,8 +442,10 @@ func (n *runtimeOwner) startFullSync(ctx context.Context, cmd *runtimev1alpha1.C
 			cmd.Message = err.Error()
 			state := n.submit(workerCtx, requestMessage{kind: "full-sync-lookup", command: cmd})
 			var retry bool
-			failures, waiting, retry = nextFullSyncAttempt(failures, waiting, err, state.err == nil && state.fullSync.Progress.GetTotalBatches() > batchesBefore)
-			if found && pc.Pipeline.Parameters.FullsyncMode == "consistent_snapshot" && state.fullSync.Position.GetGtid() != "" {
+			progress := state.fullSync.Progress
+			advanced := progress.GetTotalBatches() > before.GetTotalBatches() || !progress.GetReplayApplied().Equal(before.GetReplayApplied())
+			failures, waiting, retry = nextFullSyncAttempt(failures, waiting, err, state.err == nil && advanced)
+			if found && pc.Pipeline.Parameters.FullsyncMode == "consistent_snapshot" && state.fullSync.Position.GetGtid() != "" && progress.GetStage() != "REPLAYING" {
 				retry = false
 			}
 			if state.err == nil {
@@ -394,8 +501,8 @@ func (n *runtimeOwner) discardFullSyncBatch(pipelineID, commandID string) {
 }
 
 // runFullSync streams a bounded window of batches and saves the cursor after
-// each target commit. A resumed pass can replay in-flight rows under new IDs,
-// so the target must accept repeated writes via UPSERT.
+// each target commit. A resumable scan reuses the persisted bodies and IDs of
+// its in-flight batches before reading any more rows.
 func (n *runtimeOwner) runFullSync(ctx context.Context, cmd *runtimev1alpha1.Command, pc *runtimev1alpha1.PipelineConfig, revision uint64, publisher transport.Lease) (resultErr error) {
 	if !strings.EqualFold(pc.Pipeline.Parameters.ConflictPolicy, "UPSERT") {
 		return errFullSyncConflictPolicy
@@ -405,9 +512,16 @@ func (n *runtimeOwner) runFullSync(ctx context.Context, cmd *runtimev1alpha1.Com
 		return begun.err
 	}
 	state := begun.fullSync
-	control, err := n.claimFullSync(ctx, pc, revision, publisher)
+	control, err := n.claimFullSync(ctx, pc, revision, publisher, state.SnapshotGeneration, cmd.SnapshotResume)
 	if err != nil {
 		return err
+	}
+	var snapshotGeneration uint64
+	if cmd.GetSnapshotResume() {
+		snapshotGeneration = control.GetSnapshotGeneration()
+		if snapshotGeneration == 0 {
+			return errors.New("resumable full sync requires a fenced snapshot generation")
+		}
 	}
 	leaseCtx := ctx
 	ctx, stopCheckpoint, _ := source.MaintainCheckpoint(ctx, publisher, pc.Pipeline.Id, func(checkpointCtx context.Context) error {
@@ -418,7 +532,7 @@ func (n *runtimeOwner) runFullSync(ctx context.Context, cmd *runtimev1alpha1.Com
 			resultErr = err
 		}
 	}()
-	processor, err := engine.New(pc)
+	processor, err := engine.New(pc, engine.WithStore(n.store))
 	if err != nil {
 		return err
 	}
@@ -449,22 +563,18 @@ func (n *runtimeOwner) runFullSync(ctx context.Context, cmd *runtimev1alpha1.Com
 			})
 		defer window.Close()
 	}
-	// Every scan and catch-up batch keeps the incremental checkpoint fixed.
-	// Only the final barrier may advance it, after both windows have drained.
 	emit := func(raw *datav1alpha1.DataBatch, committed func(context.Context) error) error {
-		raw.FullSyncId, raw.PipelineId, raw.Revision = cmd.Id, cmd.PipelineId, state.Revision
-		raw.Position = iproto.CloneMessage(control.Position)
 		if window != nil {
 			return window.Submit(ctx, raw, 0, committed)
 		}
-		batch, metric, err := workermodel.Extract(ctx, processor, raw)
-		if err != nil {
-			return err
+		batch := raw
+		if raw.Stage != "transform" {
+			var err error
+			batch, err = n.extractFullSyncBatch(ctx, cmd, processor, control, raw)
+			if err != nil {
+				return err
+			}
 		}
-		if err := n.reportFullSyncExtract(ctx, cmd, metric, control); err != nil {
-			return err
-		}
-		batch.Stage = "transform"
 		if err := n.submit(ctx, requestMessage{kind: "outbound", batch: batch, revision: revision, control: control}).err; err != nil {
 			return err
 		}
@@ -473,14 +583,62 @@ func (n *runtimeOwner) runFullSync(ctx context.Context, cmd *runtimev1alpha1.Com
 		}
 		return nil
 	}
+	finish := func(position *corev1alpha1.Position, legacyHigh string) error {
+		if err := n.publishFullSyncBarrier(ctx, leaseCtx, stopCheckpoint, cmd, pc, revision, publisher, control, window, state.AttemptID, position); err != nil {
+			return err
+		}
+		return retryReceiptJobCompletion(leaseCtx, func() error {
+			return n.submit(leaseCtx, requestMessage{kind: "full-sync-finish", command: cmd, control: control, fullSync: FullSyncManifest{AttemptID: state.AttemptID, High: legacyHigh}}).err
+		})
+	}
+	replay := func(state FullSyncManifest) error {
+		position, err := n.replayFullSync(ctx, cmd, pc, control, state, processor, window, emit)
+		if err != nil {
+			return err
+		}
+		return finish(position, "")
+	}
+	bounded := cmd.FullSyncCompletion != ""
+	if bounded && state.Progress.Stage == "REPLAYING" {
+		return replay(state)
+	}
+	checkpointSegment := func(batchID string, next *engine.SegmentCursor, rows uint64) func(context.Context) error {
+		emitted := FullSyncManifest{AttemptID: state.AttemptID}
+		if batchID == "" {
+			emitted.Cursor = next.DeepCopy()
+			emitted.Progress = &runtimev1alpha1.FullSyncProgress{ScannedRows: rows}
+		}
+		return func(ctx context.Context) error {
+			return n.submit(ctx, requestMessage{kind: "full-sync-emitted", command: cmd, fullSync: emitted, fullSyncBatchID: batchID}).err
+		}
+	}
 	result, err := processor.SegmentedSnapshot(ctx, state.AttemptID, resume, func(base *corev1alpha1.Position, fingerprint string, estimatedRows uint64) error {
-		started := state
-		started.Position, started.Fingerprint = base, fingerprint
-		started.Progress = &runtimev1alpha1.FullSyncProgress{EstimatedRows: estimatedRows}
+		started := FullSyncManifest{AttemptID: state.AttemptID, Position: base, Fingerprint: fingerprint, SnapshotGeneration: snapshotGeneration,
+			Progress: &runtimev1alpha1.FullSyncProgress{EstimatedRows: estimatedRows}}
 		if err := n.submit(ctx, requestMessage{kind: "full-sync-started", command: cmd, fullSync: started}).err; err != nil {
 			return err
 		}
-		if pc.Pipeline.Parameters.FullsyncMode == "consistent_snapshot" {
+		if len(state.Admissions) > 0 {
+			if resume == nil {
+				return errors.New("full sync admissions lack a snapshot baseline")
+			}
+			for _, admission := range state.Admissions {
+				raw, err := n.restoreFullSyncBatch(ctx, state, admission, control, window == nil)
+				if err != nil {
+					return err
+				}
+				if err := emit(raw, checkpointSegment(admission.BatchID, nil, 0)); err != nil {
+					return err
+				}
+			}
+			if window != nil {
+				if err := window.Drain(ctx); err != nil {
+					return err
+				}
+			}
+			resume.Cursor = *state.Admissions[len(state.Admissions)-1].Cursor.DeepCopy()
+		}
+		if !bounded && pc.Pipeline.Parameters.FullsyncMode == "consistent_snapshot" {
 			var err error
 			capture, err = n.capturePending(ctx, failScan, pc, cmd.Id, base)
 			return err
@@ -488,12 +646,16 @@ func (n *runtimeOwner) runFullSync(ctx context.Context, cmd *runtimev1alpha1.Com
 		return nil
 	}, func(raw *datav1alpha1.DataBatch, next engine.SegmentCursor) error {
 		// Count the rows read, even when Lua filters some of them out.
-		emitted := state
-		emitted.Progress = &runtimev1alpha1.FullSyncProgress{ScannedRows: uint64(len(raw.Events))}
-		emitted.Cursor = next.DeepCopy()
-		return emit(raw, func(ctx context.Context) error {
-			return n.submit(ctx, requestMessage{kind: "full-sync-emitted", command: cmd, fullSync: emitted}).err
-		})
+		prepareFullSyncBatch(raw, state, control)
+		if snapshotGeneration == 0 {
+			return emit(raw, checkpointSegment("", &next, uint64(len(raw.Events))))
+		}
+		raw.SnapshotGeneration = snapshotGeneration
+		if err := n.submit(ctx, requestMessage{kind: "full-sync-admit", command: cmd, batch: raw, control: control,
+			fullSync: FullSyncManifest{AttemptID: state.AttemptID, Cursor: &next}}).err; err != nil {
+			return err
+		}
+		return emit(raw, checkpointSegment(raw.Id, nil, 0))
 	}, func(tables, _ uint64) error {
 		progress := state
 		progress.Progress = &runtimev1alpha1.FullSyncProgress{Tables: tables}
@@ -512,16 +674,33 @@ func (n *runtimeOwner) runFullSync(ctx context.Context, cmd *runtimev1alpha1.Com
 	if err != nil {
 		return err
 	}
+	if bounded && result.High == "" {
+		// A consistent view does not need overlapping row rewrites, but the
+		// command still records a finite target before waiting for the scan.
+		current, err := processor.CurrentPosition(ctx)
+		if err != nil {
+			return err
+		}
+		result.High = current.GetGtid()
+	}
 	if window != nil {
 		if err := window.Drain(ctx); err != nil {
 			return err
 		}
+	}
+	if bounded {
+		started := n.submit(ctx, requestMessage{kind: "full-sync-replay-start", command: cmd, control: control, fullSync: FullSyncManifest{AttemptID: state.AttemptID, High: result.High}})
+		if started.err != nil {
+			return started.err
+		}
+		return replay(started.fullSync)
 	}
 	if capture != nil {
 		if err := capture.finish(); err != nil {
 			return err
 		}
 		last, err := capture.drain(ctx, result.Base, func(raw *datav1alpha1.DataBatch) error {
+			prepareFullSyncBatch(raw, state, control)
 			return emit(raw, nil)
 		})
 		if cause := context.Cause(ctx); cause != nil {
@@ -540,10 +719,7 @@ func (n *runtimeOwner) runFullSync(ctx context.Context, cmd *runtimev1alpha1.Com
 		}
 		result.Base = last
 	}
-	if err := n.publishFullSyncBarrier(ctx, leaseCtx, stopCheckpoint, cmd, pc, revision, publisher, control, state.AttemptID, result.Base); err != nil {
-		return err
-	}
-	if err = n.submit(leaseCtx, requestMessage{kind: "full-sync-finish", command: cmd, fullSync: FullSyncManifest{High: result.High}}).err; err != nil {
+	if err := finish(result.Base, result.High); err != nil {
 		return err
 	}
 	if capture != nil {
@@ -561,13 +737,48 @@ func (n *runtimeOwner) reportFullSyncExtract(ctx context.Context, cmd *runtimev1
 	return n.submit(ctx, requestMessage{kind: "telemetry", metric: metric, status: status, control: control}).err
 }
 
-// publishFullSyncBarrier publishes the barrier batch that advances the incremental
-// checkpoint to the snapshot position and compacts it. It runs only after every
-// row batch has been acknowledged.
-func (n *runtimeOwner) publishFullSyncBarrier(ctx, leaseCtx context.Context, stopCheckpoint func() error, cmd *runtimev1alpha1.Command, pc *runtimev1alpha1.PipelineConfig, revision uint64, publisher transport.Lease, control *runtimev1alpha1.PipelineControl, attemptID string, position *corev1alpha1.Position) error {
-	identity := sha256.Sum256([]byte(attemptID + "/complete"))
-	barrier := &datav1alpha1.DataBatch{Id: hex.EncodeToString(identity[:]), PipelineId: pc.Pipeline.Id, FullSyncId: cmd.Id, Position: iproto.CloneMessage(position), At: metav1.Timestamp(time.Now().UTC())}
-	if err := n.submit(ctx, requestMessage{kind: "outbound", batch: barrier, revision: revision, control: control}).err; err != nil {
+// prepareFullSyncBatch parks the incremental checkpoint at the claim position.
+func prepareFullSyncBatch(batch *datav1alpha1.DataBatch, state FullSyncManifest, control *runtimev1alpha1.PipelineControl) {
+	batch.FullSyncId, batch.PipelineId, batch.Revision = state.CommandID, state.PipelineID, state.Revision
+	batch.Position = iproto.CloneMessage(control.Position)
+}
+
+func (n *runtimeOwner) restoreFullSyncBatch(ctx context.Context, state FullSyncManifest, admission FullSyncAdmission, control *runtimev1alpha1.PipelineControl, serial bool) (*datav1alpha1.DataBatch, error) {
+	batch, err := n.loadFullSyncAdmission(state, admission)
+	if err != nil {
+		return nil, err
+	}
+	prepareFullSyncBatch(batch, state, control)
+	if serial && admission.Extracted {
+		workermodel.Trace(ctx, batch, "extract", "replayed", time.Time{}, 0, nil, nil)
+	}
+	return batch, nil
+}
+
+func (n *runtimeOwner) extractFullSyncBatch(ctx context.Context, cmd *runtimev1alpha1.Command, processor *engine.Engine, control *runtimev1alpha1.PipelineControl, raw *datav1alpha1.DataBatch) (*datav1alpha1.DataBatch, error) {
+	batch, metric, err := workermodel.Extract(ctx, processor, raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := n.reportFullSyncExtract(ctx, cmd, metric, control); err != nil {
+		return nil, err
+	}
+	batch.Stage = "transform"
+	return batch, nil
+}
+
+// publishFullSyncBarrier advances and compacts the incremental checkpoint
+// once the target has acknowledged every scan and replay batch.
+func (n *runtimeOwner) publishFullSyncBarrier(ctx, leaseCtx context.Context, stopCheckpoint func() error, cmd *runtimev1alpha1.Command, pc *runtimev1alpha1.PipelineConfig, revision uint64, publisher transport.Lease, control *runtimev1alpha1.PipelineControl, window *source.Window, attemptID string, position *corev1alpha1.Position) error {
+	barrier := &datav1alpha1.DataBatch{Id: fullSyncBarrierID(attemptID), PipelineId: pc.Pipeline.Id, FullSyncId: cmd.Id, Position: iproto.CloneMessage(position), At: metav1.Timestamp(time.Now().UTC())}
+	if window != nil && pc.TargetOrdered {
+		if err := window.Submit(ctx, barrier, 0, nil); err != nil {
+			return err
+		}
+		if err := window.Drain(ctx); err != nil {
+			return err
+		}
+	} else if err := n.submit(ctx, requestMessage{kind: "outbound", batch: barrier, revision: revision, control: control}).err; err != nil {
 		return err
 	}
 	if err := stopCheckpoint(); err != nil {
@@ -581,7 +792,7 @@ func (n *runtimeOwner) publishFullSyncBarrier(ctx, leaseCtx context.Context, sto
 	return nil
 }
 
-func (n *runtimeOwner) claimFullSync(ctx context.Context, pc *runtimev1alpha1.PipelineConfig, revision uint64, publisher transport.Lease) (*runtimev1alpha1.PipelineControl, error) {
+func (n *runtimeOwner) claimFullSync(ctx context.Context, pc *runtimev1alpha1.PipelineConfig, revision uint64, publisher transport.Lease, snapshotGeneration uint64, resumeSnapshot bool) (*runtimev1alpha1.PipelineControl, error) {
 	if publisher == nil {
 		result := n.submit(ctx, requestMessage{kind: "lookup", pipeline: pc.Pipeline.Id})
 		return result.control, result.err
@@ -598,8 +809,11 @@ func (n *runtimeOwner) claimFullSync(ctx context.Context, pc *runtimev1alpha1.Pi
 	if current.err != nil {
 		return &runtimev1alpha1.PipelineControl{}, current.err
 	}
+	if snapshotFenceRetired(current.control, snapshotGeneration) {
+		return &runtimev1alpha1.PipelineControl{}, errSnapshotFenceRetired
+	}
 	floor = max(floor, current.control.Generation)
-	return n.claimSelector(ctx, pc, revision, publisher, current.control.Position, floor)
+	return n.claimSelectorSnapshot(ctx, pc, revision, publisher, current.control.Position, floor, snapshotGeneration, resumeSnapshot)
 }
 
 func isFullSync(action string) bool { return action == "full-sync" }
@@ -658,7 +872,7 @@ func fullSyncRetryDelay(waiting int) time.Duration {
 
 // fullSyncRetryable reports whether a fresh scan attempt can succeed after err.
 func fullSyncRetryable(err error) bool {
-	return !errors.Is(err, store.ErrPendingFull) && engine.Classify(err) != "BINLOG_PURGED" && !engine.IsPermanentSnapshotError(err) && !errors.Is(err, errFullSyncConflictPolicy) && !errors.Is(err, transport.ErrMessageTooLarge)
+	return !errors.Is(err, store.ErrPendingFull) && engine.Classify(err) != "BINLOG_PURGED" && !engine.IsPermanentSnapshotError(err) && !errors.Is(err, errFullSyncConflictPolicy) && !errors.Is(err, errSnapshotFenceRetired) && !errors.Is(err, transport.ErrMessageTooLarge)
 }
 
 // fullSyncWindow returns how many batches one scan attempt may keep in flight.

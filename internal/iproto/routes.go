@@ -16,3 +16,6 @@ func ControlRoute(pipelineID string) string { return "control." + pipelineID }
 
 // ControlCommitFailed tells the source owner that a loader abandoned a window batch.
 const ControlCommitFailed = "COMMIT_FAILED"
+
+// ControlReceiptJobDone confirms that the source durably completed a synchronization command.
+const ControlReceiptJobDone = "RECEIPT_JOB_DONE"

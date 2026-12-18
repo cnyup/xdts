@@ -44,6 +44,7 @@ func (m *Manager) snapshotResponse(body []byte, role string) *runtimev1alpha1.Re
 		src = compactSnapshot(src)
 	}
 	public := src.Public()
+	public.Statuses = m.pipelineStatusView()
 	restrictSnapshot(public, role)
 	response := resources.Success(http.StatusOK, public)
 	if m.readingCommitted && response.Status == http.StatusOK {

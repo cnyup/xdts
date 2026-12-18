@@ -26,8 +26,7 @@ func (r requestMessage) owned() requestMessage {
 	r.verify = copyMessage(r.verify)
 	r.log = copyMessage(r.log)
 	r.ackEnvelope = copyMessage(r.ackEnvelope)
-	r.fullSync.Position = copyMessage(r.fullSync.Position)
-	r.fullSync.Progress = copyMessage(r.fullSync.Progress)
+	r.fullSync = *r.fullSync.DeepCopy()
 	return r
 }
 
@@ -60,8 +59,8 @@ func (r responseMessage) owned() responseMessage {
 	r.position = iproto.CloneMessage(r.position)
 	r.pending = iproto.CloneMessage(r.pending)
 	r.control = iproto.CloneMessage(r.control)
-	r.fullSync.Position = iproto.CloneMessage(r.fullSync.Position)
-	r.fullSync.Progress = iproto.CloneMessage(r.fullSync.Progress)
+	r.receiptCompletion = copyMessage(r.receiptCompletion)
+	r.fullSync = *r.fullSync.DeepCopy()
 	if r.checkpointMarker != nil {
 		r.checkpointMarker = append([]byte(nil), r.checkpointMarker...)
 	}
