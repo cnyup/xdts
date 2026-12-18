@@ -80,7 +80,7 @@ func (n *runtimeOwner) validateSourceCommand(cmd *runtimev1alpha1.Command) error
 	}
 	switch cmd.Action {
 	case "test-source", "list-databases", "list-tables", "list-columns":
-	case "sync-keys", "delete-keys":
+	case "sync-keys", "delete-keys", runtimev1alpha1.RepairDeleteKeys:
 		if err := cmd.ValidateKeyArguments(); err != nil {
 			return transport.Permanent(err)
 		}
@@ -104,7 +104,7 @@ func (n *runtimeOwner) validateSourceCommand(cmd *runtimev1alpha1.Command) error
 
 func validNodeCommandAction(action string) bool {
 	switch action {
-	case "read-position", "key-tables", "key-columns", "restart", "reset-position", "delete-position", "full-sync", "cancel-full-sync", "sync-keys", "delete-keys", "verify", "test-source", "list-databases", "list-tables", "list-columns":
+	case "read-position", "key-tables", "key-columns", "restart", "reset-position", "delete-position", "full-sync", "cancel-full-sync", "sync-keys", "delete-keys", runtimev1alpha1.RepairDeleteKeys, "verify", "test-source", "list-databases", "list-tables", "list-columns":
 		return true
 	default:
 		return false

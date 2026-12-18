@@ -73,8 +73,15 @@ func (m *Manager) issueConsistencyRepair(state *telemetryv1alpha1.ConsistencySta
 	if err := m.consistencyRepairReady(pipeline, revision, now); err != nil {
 		return err
 	}
-	nodeID, err := m.verifyNode(pipeline, consistency.StageRepair, revision, nil, now, true)
+	var requiredCapabilities []string
+	if planned.Action == consistency.DeleteKeys {
+		requiredCapabilities = []string{runtimev1alpha1.CapabilityVerifyRepairDelete}
+	}
+	nodeID, err := m.verifyNode(pipeline, consistency.StageRepair, revision, nil, now, true, requiredCapabilities...)
 	if err != nil {
+		if planned.Action == consistency.DeleteKeys && errors.Is(err, errVerifyNodeUnsupported) {
+			return errors.New("the Select node must support guarded consistency deletion")
+		}
 		return err
 	}
 	active := 0

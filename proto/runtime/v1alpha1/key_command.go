@@ -9,6 +9,9 @@ import (
 	metav1 "xdts.io/mysql/proto/meta/v1"
 )
 
+// RepairDeleteKeys is the internal command for deleting target-only rows found by a check.
+const RepairDeleteKeys = "repair-delete-keys"
+
 // The bounds of what one key command carries. A command is kept in the Manager's state, in its outbox and
 // history, and in the state of the node that runs it, so the keys must stay small.
 const (
@@ -81,8 +84,7 @@ func (x *Command) ValidateKeyArguments() error {
 
 func isControl(r rune) bool { return r < 0x20 || r == 0x7f }
 
-// KeyAction reports whether action is a command that corrects rows by their keys: sync-keys copies the current
-// rows from the source, delete-keys removes them from the target.
+// KeyAction reports whether the command copies or deletes rows by their keys.
 func KeyAction(action string) bool {
-	return action == "sync-keys" || action == "delete-keys"
+	return action == "sync-keys" || action == "delete-keys" || action == RepairDeleteKeys
 }

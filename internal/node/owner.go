@@ -828,7 +828,7 @@ func (n *runtimeOwner) handleEnvelope(ctx context.Context, envelope *runtimev1al
 		case "full-sync":
 			n.startFullSync(ctx, cmd)
 			return nil
-		case "sync-keys", "delete-keys":
+		case "sync-keys", "delete-keys", runtimev1alpha1.RepairDeleteKeys:
 			n.startKeySync(ctx, cmd)
 			return nil
 		case "read-position", "key-tables", "key-columns", "test-source", "list-databases", "list-tables", "list-columns":
@@ -1118,6 +1118,7 @@ func (n *runtimeOwner) helloPayload() *runtimev1alpha1.Hello {
 	}
 	capabilities := []string{
 		runtimev1alpha1.CapabilityVerify, runtimev1alpha1.CapabilityVerifyRepair,
+		runtimev1alpha1.CapabilityVerifyRepairDelete,
 		runtimev1alpha1.CapabilityPipelineConfiguration, runtimev1alpha1.CapabilityTargetOrderedSETL,
 		runtimev1alpha1.CapabilityBoundedFullSync, runtimev1alpha1.CapabilitySnapshotResume,
 		runtimev1alpha1.CapabilitySnapshotResumeLua,

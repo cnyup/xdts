@@ -906,6 +906,9 @@ func (m *Manager) queueCommand(cmd *runtimev1alpha1.Command, nodeID, userID stri
 		cmd.FullSync = &runtimev1alpha1.FullSyncProgress{Stage: "SCANNING"}
 	}
 	wireCommand := iproto.CloneMessage(cmd)
+	if cmd.Action == "delete-keys" && userID == "" {
+		wireCommand.Action = runtimev1alpha1.RepairDeleteKeys
+	}
 	if cmd.Action == "test-source" || strings.HasPrefix(cmd.Action, "list-") {
 		for _, source := range m.state.Snapshot.Sources {
 			if source.Id == cmd.SourceId {

@@ -30,6 +30,9 @@ type KeyRequest struct {
 	// Delete asks for the rows to be deleted from the target. Without it the rows are read from the source and
 	// written to the target as they are now.
 	Delete bool
+	// RepairDelete identifies keys inferred by a consistency check. The check compares textual key bytes,
+	// while the target can compare those same keys using a case- or accent-insensitive collation.
+	RepairDelete bool
 	// Live says that the channel of the pipeline is started while the keys are corrected. The incremental stream
 	// then replays what the source did while the command ran, and the result names the position up to which it
 	// has to be told, see KeyResult.High.
@@ -117,6 +120,9 @@ func (e *Engine) readExecutedGTID(ctx context.Context) (string, error) {
 
 func (e *Engine) syncKeys(ctx context.Context, runID string, request KeyRequest, emit func(*datav1alpha1.DataBatch) error) (KeyResult, error) {
 	var result KeyResult
+	if request.RepairDelete && !request.Delete {
+		return result, permanentError("repair deletion requires a delete request")
+	}
 	if len(request.Columns) == 0 || len(request.Keys) == 0 {
 		return result, permanentError("key request names no keys")
 	}
@@ -235,6 +241,9 @@ func (table snapshotTable) keyArguments(request KeyRequest) ([][]any, error) {
 		}
 		if order[position] < 0 {
 			return nil, permanentError("key columns must be " + strings.Join(table.keys, ", "))
+		}
+		if request.RepairDelete && table.keyKind(key) == 's' {
+			return nil, permanentError("a consistency check cannot infer deletions for textual primary keys")
 		}
 	}
 	arguments := make([][]any, len(request.Keys))

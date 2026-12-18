@@ -112,17 +112,20 @@ func (m *Manager) validVerifyPublication(command *runtimev1alpha1.Command) bool 
 
 // verifyNode selects an available node with the required revision and capabilities.
 // The scheduler retries busy nodes separately from unsupported stages.
-func (m *Manager) verifyNode(pipeline *corev1alpha1.Pipeline, stage string, revision uint64, taken map[string]bool, now time.Time, repair bool) (string, error) {
+func (m *Manager) verifyNode(pipeline *corev1alpha1.Pipeline, stage string, revision uint64, taken map[string]bool, now time.Time, repair bool, extraCapabilities ...string) (string, error) {
 	var busy, unsupported bool
 	for _, id := range verifyNodes(pipeline, stage) {
 		index := slices.IndexFunc(m.state.Snapshot.Nodes, func(node *corev1alpha1.Node) bool { return node.Id == id })
 		if index < 0 || !m.nodeFitsVerify(m.state.Snapshot.Nodes[index], pipeline.Id, revision, now) {
 			continue
 		}
-		switch node := m.state.Snapshot.Nodes[index]; {
-		case !slices.Contains(node.GetSystem().GetCapabilities(), runtimev1alpha1.CapabilityVerify):
+		capabilities := m.state.Snapshot.Nodes[index].GetSystem().GetCapabilities()
+		switch {
+		case !slices.Contains(capabilities, runtimev1alpha1.CapabilityVerify):
 			unsupported = true
-		case repair && !slices.Contains(node.GetSystem().GetCapabilities(), runtimev1alpha1.CapabilityVerifyRepair):
+		case repair && !slices.Contains(capabilities, runtimev1alpha1.CapabilityVerifyRepair):
+			unsupported = true
+		case slices.ContainsFunc(extraCapabilities, func(required string) bool { return !slices.Contains(capabilities, required) }):
 			unsupported = true
 		case taken[id]:
 			busy = true

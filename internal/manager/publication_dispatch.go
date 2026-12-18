@@ -66,7 +66,7 @@ func (m *Manager) handlePublicationClaimRequest(req *runtimev1alpha1.Request) (*
 		}
 		// Local enqueue time is only a scheduling hint. The claim uses the
 		// persisted progress and retry deadlines shared by every instance.
-		if !m.publicationDueAt(*pending, now, time.Time{}) || !m.validPublication(*pending) {
+		if !m.publicationDueAt(*pending, now, time.Time{}) || !m.preparePublication(pending) {
 			return &runtimev1alpha1.Response{Status: 204}, false
 		}
 		pending.DispatchToken = metav1.NewID()
@@ -76,7 +76,7 @@ func (m *Manager) handlePublicationClaimRequest(req *runtimev1alpha1.Request) (*
 	return &runtimev1alpha1.Response{Status: 204}, false
 }
 
-func (m *Manager) validPublication(pending statemodel.OutboundMessage) bool {
+func (m *Manager) preparePublication(pending *statemodel.OutboundMessage) bool {
 	nodeIndex := slices.IndexFunc(m.state.Snapshot.Nodes, func(node *corev1alpha1.Node) bool { return node.Id == pending.NodeID })
 	if nodeIndex < 0 || pending.Revision > m.state.Snapshot.Revision || pending.Route != iproto.NodeRoute(pending.NodeID, pending.Kind) {
 		return false
@@ -90,21 +90,32 @@ func (m *Manager) validPublication(pending statemodel.OutboundMessage) bool {
 		var runtime = &runtimev1alpha1.RuntimeConfig{}
 		return envelope.Id == pending.ID && envelope.DecodePayload(runtime) == nil && runtime.NodeId == pending.NodeID && runtime.Revision == pending.Revision
 	case runtimev1alpha1.KindCommand:
-		if !m.state.Snapshot.Nodes[nodeIndex].Enabled {
+		node := m.state.Snapshot.Nodes[nodeIndex]
+		if !node.Enabled {
 			return false
 		}
-		var command = &runtimev1alpha1.Command{}
-		if envelope.DecodePayload(command) == nil && runtimev1alpha1.VerifyAction(command.Action) {
+		command := &runtimev1alpha1.Command{}
+		if envelope.DecodePayload(command) != nil || command.Id != pending.ID || command.NodeId != pending.NodeID || command.PipelineId != envelope.PipelineId {
+			return false
+		}
+		if runtimev1alpha1.VerifyAction(command.Action) {
 			// A stage of a consistency check is not one of the commands of the node that are kept. The cycle that waits
 			// for its answer is what says that it is valid.
-			return command.Id == pending.ID && command.NodeId == pending.NodeID && m.validVerifyPublication(command)
+			return m.validVerifyPublication(command)
 		}
-		if envelope.DecodePayload(command) != nil || command.Id != pending.ID || command.NodeId != pending.NodeID || !slices.ContainsFunc(m.state.Snapshot.Commands, func(value *runtimev1alpha1.Command) bool {
-			return value.Id == pending.ID && value.NodeId == pending.NodeID && isActiveCommand(value.Status)
+		if !slices.ContainsFunc(m.state.Snapshot.Commands, func(value *runtimev1alpha1.Command) bool {
+			return value.Id == pending.ID && value.NodeId == pending.NodeID && value.PipelineId == command.PipelineId && isActiveCommand(value.Status)
 		}) {
 			return false
 		}
+		legacyDelete := command.Action == consistency.DeleteKeys && !m.explicitKeyCommand(command)
+		if legacyDelete {
+			command.Action = runtimev1alpha1.RepairDeleteKeys
+		}
 		if isKeyAction(command.Action) && !m.validKeyPublication(command) {
+			return false
+		}
+		if command.Action == runtimev1alpha1.RepairDeleteKeys && (command.PipelineId == "" || !slices.Contains(node.GetSystem().GetCapabilities(), runtimev1alpha1.CapabilityVerifyRepairDelete)) {
 			return false
 		}
 		if command.PipelineId == "" {
@@ -115,7 +126,13 @@ func (m *Manager) validPublication(pending statemodel.OutboundMessage) bool {
 				continue
 			}
 			if runtimev1alpha1.PipelineInspection(command.Action) || holdsPipeline(command.Action) || command.Action == "cancel-full-sync" || command.Action == "reset-position" || command.Action == "delete-position" {
-				return slices.Contains(pipeline.SelectNodes, pending.NodeID)
+				if !slices.Contains(pipeline.SelectNodes, pending.NodeID) {
+					return false
+				}
+				if legacyDelete {
+					return m.upgradeRepairDeletePublication(pending, command)
+				}
+				return true
 			}
 			return validation.NodeOwnsPipelineStage(pipeline, pending.NodeID, "PIPELINE")
 		}
@@ -123,16 +140,40 @@ func (m *Manager) validPublication(pending statemodel.OutboundMessage) bool {
 	return false
 }
 
-func (m *Manager) validKeyPublication(command *runtimev1alpha1.Command) bool {
-	for _, key := range command.Keys {
-		if consistency.KeyMayBeTruncated(key.GetValues()) {
-			// The queue uses the same KeyTuple for both explicit and consistency-generated commands.
-			return slices.ContainsFunc(m.state.Snapshot.Audit, func(record *telemetryv1alpha1.AuditRecord) bool {
-				return record.GetResource() == "commands/"+command.Id && record.GetUserId() != ""
-			})
-		}
+// Keep the command ID so the node can return the current state if it already received the legacy command.
+func (m *Manager) upgradeRepairDeletePublication(pending *statemodel.OutboundMessage, command *runtimev1alpha1.Command) bool {
+	if command.ValidateKeyArguments() != nil {
+		return false
 	}
+	envelope, err := runtimev1alpha1.NewEnvelope(pending.Kind, pending.NodeID, command.PipelineId, pending.Revision, command)
+	if err != nil {
+		return false
+	}
+	body, err := envelope.Encode(m.state.NodeSecrets[pending.NodeID])
+	if err != nil {
+		return false
+	}
+	pending.Body = body
 	return true
+}
+
+func (m *Manager) validKeyPublication(command *runtimev1alpha1.Command) bool {
+	mayBeTruncated := slices.ContainsFunc(command.Keys, func(key *runtimev1alpha1.KeyTuple) bool {
+		return consistency.KeyMayBeTruncated(key.GetValues())
+	})
+	if command.Action == runtimev1alpha1.RepairDeleteKeys {
+		return !mayBeTruncated
+	}
+	if command.Action != consistency.DeleteKeys && !mayBeTruncated {
+		return true
+	}
+	return m.explicitKeyCommand(command)
+}
+
+func (m *Manager) explicitKeyCommand(command *runtimev1alpha1.Command) bool {
+	return slices.ContainsFunc(m.state.Snapshot.Audit, func(record *telemetryv1alpha1.AuditRecord) bool {
+		return record.GetResource() == "commands/"+command.Id && record.GetUserId() != ""
+	})
 }
 
 func (m *Manager) handlePublicationResult(req *runtimev1alpha1.Request) (*runtimev1alpha1.Response, bool) {

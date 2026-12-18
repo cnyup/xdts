@@ -93,8 +93,9 @@ func (options RepairOptions) repairRefusal(problem *telemetryv1alpha1.Consistenc
 }
 
 const (
-	noUpsert = "the rows that the source has are not copied, as the pipeline does not take in rows that are already at the target (conflict policy UPSERT)"
-	noDelete = "the rows that only the target has are not deleted, as deleting them is not enabled"
+	noUpsert             = "the rows that the source has are not copied, as the pipeline does not take in rows that are already at the target (conflict policy UPSERT)"
+	noDelete             = "the rows that only the target has are not deleted, as deleting them is not enabled"
+	noVerifiedDeleteKeys = "deleting rows found only at the target requires verified numeric or temporal key columns"
 )
 
 // AutoTables selects eligible tables in check order, up to the per-cycle limit.
@@ -342,13 +343,20 @@ func planRepair(cycle *telemetryv1alpha1.ConsistencyCycle, check *corev1alpha1.C
 
 	columns := unit.KeyColumns
 	syncKeys := repairKeys(columns, said.SourceOnlyKeys, said.ChangedKeys)
-	deleteKeys := repairKeys(columns, said.TargetOnlyKeys)
+	var deleteKeys [][]string
 	var notes []string
 	if said.SourceOnly+said.Changed > 0 && !repair.Upsert {
 		syncKeys, notes = nil, append(notes, noUpsert)
 	}
-	if said.TargetOnly > 0 && !repair.DeleteExtra {
-		deleteKeys, notes = nil, append(notes, noDelete)
+	if said.TargetOnly > 0 {
+		switch {
+		case !repair.DeleteExtra:
+			notes = append(notes, noDelete)
+		case !verifiedDeleteKeyFamilies(unit):
+			notes = append(notes, noVerifiedDeleteKeys)
+		default:
+			deleteKeys = repairKeys(columns, said.TargetOnlyKeys)
+		}
 	}
 	room := int(limit)
 	syncKeys = syncKeys[:min(len(syncKeys), room)]
@@ -399,6 +407,26 @@ func planRepair(cycle *telemetryv1alpha1.ConsistencyCycle, check *corev1alpha1.C
 		reason += "; " + strings.Join(notes, "; ")
 	}
 	problem.Reason = clip(reason, MaxReasonBytes)
+}
+
+// verifiedDeleteKeyFamilies excludes text keys, since the verification hash and
+// MySQL's text collation can disagree about whether two keys identify one row.
+func verifiedDeleteKeyFamilies(unit *runtimev1alpha1.VerifyUnit) bool {
+	if len(unit.KeyColumns) == 0 || len(unit.Columns) != len(unit.Families) {
+		return false
+	}
+	for _, key := range unit.KeyColumns {
+		index := slices.IndexFunc(unit.Columns, func(column string) bool { return strings.EqualFold(column, key) })
+		if index < 0 {
+			return false
+		}
+		switch unit.Families[index] {
+		case runtimev1alpha1.VerifyFamilyNumber, runtimev1alpha1.VerifyFamilyTime:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // repairSource is the source table that the key commands for a table name, or false when the table is not filled from

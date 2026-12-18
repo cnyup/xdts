@@ -295,7 +295,7 @@ Manager 可为已确认的 `DIFFERENT` 表自动修复，或由管理员、操�
 
 - 自动修复受 `repair_limit`（默认每表 1000 键）、单轮 20 条命令、每小时 60 条命令和连续无进展 3 次尝试限制；差异同时超过每表键上限与表行数十分之一时建议全量同步。
 - 手动入口为 `POST /api/consistency-checks/{id}/repair`，请求体可省略或为 `{"tables":["shop.orders"],"delete_extra":false}`。`tables` 使用目标端明确表名，省略时选择可修复的已确认差异表；单次最多 256 表、50 条命令。版本化入口为 `POST /apis/api.mysql.xdts.io/v1alpha1/consistency-checks/{id}/repair`，请求体的删除字段使用 `deleteExtra`，其他字段相同。成功返回 202，表示已接受异步周期，不表示数据已一致。
-- 自动删除目标额外行需启用 `repair_delete`；手动每次均默认不删除，必须在该次请求显式允许，不继承自动删除配置。复制源端数据需要 Pipeline 使用 UPSERT。无键或不能按键修复的表只报告差异。
+- 自动删除目标额外行需启用 `repair_delete`；手动发起一致性修复时，须在本次请求允许删除。由校验推断的删除只用于整数和日期时间键，并要求 Select 节点支持执行前复核键类型。校验仍可发现文本主键的差异，确认目标行应删除后可直接指定完整主键执行 `delete-keys`。复制源端数据需要 Pipeline 使用 UPSERT。无键或不能按键修复的表只报告差异。
 - 修复复用 `sync-keys` / `delete-keys`，支持 Channel 运行中插队；同表一条命令失败后跳过该表后续命令，其他表继续。成功后状态为 `REPAIRING`，等待 `recheck_seconds` 后复核，不直接标为 MATCH。
 - 单条修复命令等待上限为 10 分钟。超时报告失败，但保留 Node 持久化命令及 Pipeline 占用，直到收到最终应答；不会把网络超时当作已取消写入。手动启动和实际键命令均记入审计。
 

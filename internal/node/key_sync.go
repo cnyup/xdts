@@ -124,7 +124,11 @@ func (n *runtimeOwner) runKeySync(ctx context.Context, cmd *runtimev1alpha1.Comm
 			return err
 		}
 		run.control = control
-		request := engine.KeyRequest{Schema: cmd.Schema, Table: cmd.Table, Columns: cmd.KeyColumns, Delete: cmd.Action == "delete-keys", Live: live}
+		repairDelete := cmd.Action == runtimev1alpha1.RepairDeleteKeys
+		request := engine.KeyRequest{
+			Schema: cmd.Schema, Table: cmd.Table, Columns: cmd.KeyColumns,
+			Delete: cmd.Action == "delete-keys" || repairDelete, RepairDelete: repairDelete, Live: live,
+		}
 		for _, key := range cmd.Keys {
 			request.Keys = append(request.Keys, key.GetValues())
 		}
@@ -198,7 +202,7 @@ func counted(count uint64, one, many string) string {
 
 // keySyncSummary summarizes a key command for the operator.
 func keySyncSummary(cmd *runtimev1alpha1.Command, result engine.KeyResult) string {
-	if cmd.Action == "delete-keys" {
+	if cmd.Action == "delete-keys" || cmd.Action == runtimev1alpha1.RepairDeleteKeys {
 		return "deleted " + counted(result.Keys, "key", "keys") + " from the target"
 	}
 	summary := "synced " + counted(result.Keys, "key", "keys") + ": " + counted(result.Rows, "row", "rows") + " written to the target"
@@ -224,8 +228,7 @@ func keySyncFailure(cmd *runtimev1alpha1.Command, err error, workerCtx context.C
 	return err.Error()
 }
 
-// isKeyCommand reports whether action is a key command: sync-keys copies the rows of the keys from the
-// source, and delete-keys deletes them from the target.
+// isKeyCommand reports whether the command copies or deletes rows by their keys.
 func isKeyCommand(action string) bool { return runtimev1alpha1.KeyAction(action) }
 
 // holdsPipeline reports whether a running command of this action keeps the incremental source of its pipeline

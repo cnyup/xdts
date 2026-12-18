@@ -27,6 +27,9 @@ const CapabilityVerify = "verify"
 // CapabilityVerifyRepair advertises support for returning repair keys during classification.
 const CapabilityVerifyRepair = "verify-repair"
 
+// CapabilityVerifyRepairDelete advertises support for checking the key types again before a repair deletes rows.
+const CapabilityVerifyRepairDelete = "verify-repair-delete"
+
 // What a stage says of a table that it could not judge, in VerifyUnit.Status.
 const (
 	// VerifyUnsupported marks a table that a check cannot take, with the reason.
