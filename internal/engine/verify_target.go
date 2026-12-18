@@ -113,7 +113,7 @@ func (e *Engine) prepareVerifyTarget(ctx context.Context, conn *sql.Conn, asked 
 }
 
 // digestTargetTable reads the rows of a target table, up to limit, and hands the image of each to visit.
-func (e *Engine) digestTargetTable(ctx context.Context, conn *sql.Conn, table *verifyTargetTable, limit uint64, visit func(verifyImage), withKey bool) error {
+func (e *Engine) digestTargetTable(ctx context.Context, conn *sql.Conn, table *verifyTargetTable, limit uint64, filter verifyFilter, visit func(verifyImage)) error {
 	hasher := newVerifyHasher(table.shape)
 	values := make([]*valuev1alpha1.SQLValue, len(table.stored))
 	return readVerifyTable(ctx, conn, table.query, limit, func(names []string, raw []any) error {
@@ -124,7 +124,9 @@ func (e *Engine) digestTargetTable(ctx context.Context, conn *sql.Conn, table *v
 		for index, column := range table.stored {
 			values[index] = row[column]
 		}
-		visit(hasher.image(values, withKey))
+		if image, ok := hasher.selectedImage(values, filter != nil, filter); ok {
+			visit(image)
+		}
 		return nil
 	})
 }
@@ -148,7 +150,7 @@ func (e *Engine) VerifyCompare(ctx context.Context, request *runtimev1alpha1.Ver
 		}
 		if problem == nil {
 			digest := &verifyDigest{}
-			err = e.digestTargetTable(ctx, conn, table, verifyTargetLimit(asked.SourceRows), func(image verifyImage) { digest.add(image.bucket, image.rowHash) }, false)
+			err = e.digestTargetTable(ctx, conn, table, verifyTargetLimit(asked.SourceRows), nil, func(image verifyImage) { digest.add(image.bucket, image.rowHash) })
 			switch {
 			case err == nil:
 				unit.TargetRows = digest.rows
@@ -195,21 +197,14 @@ func (e *Engine) VerifyClassify(ctx context.Context, request *runtimev1alpha1.Ve
 		}
 		if problem == nil {
 			var lines []*runtimev1alpha1.VerifyRow
-			mask := int(asked.Buckets) - 1
-			wanted := make(map[int]bool, len(asked.Different))
-			for _, bucket := range asked.Different {
-				wanted[int(bucket)] = true
-			}
-			err = e.digestTargetTable(ctx, conn, table, verifyTargetLimit(asked.SourceRows), func(image verifyImage) {
-				if !wanted[image.bucket&mask] {
-					return
-				}
+			wanted := detailBuckets(asked.Buckets, asked.Different)
+			err = e.digestTargetTable(ctx, conn, table, verifyTargetLimit(asked.SourceRows), wanted, func(image verifyImage) {
 				if len(lines) >= 4*runtimev1alpha1.MaxVerifyLines {
 					unit.Partial = true
 					return
 				}
 				lines = append(lines, &runtimev1alpha1.VerifyRow{KeyHash: image.keyHash, RowHash: image.rowHash, Key: image.key})
-			}, true)
+			})
 			if err != nil {
 				if problem = verifyProblemOf(err); problem == nil {
 					return nil, err
