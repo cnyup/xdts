@@ -101,6 +101,12 @@ func (c *Config) validateNodeSettings() error {
 	if c.Node.GetStorage() == nil || strings.TrimSpace(c.Node.GetStorage().GetPath()) == "" {
 		return errors.New("spec.node.storage.path is required")
 	}
+	if dsn := c.Node.GetStorage().GetMysqlDSN(); dsn != "" {
+		database, err := mysql.ParseDSN(dsn)
+		if err != nil || strings.TrimSpace(database.DBName) == "" || strings.TrimSpace(database.User) == "" {
+			return errors.New("spec.node.storage.mysqlDSN must identify a dedicated MySQL database and username")
+		}
+	}
 	return nil
 }
 
@@ -206,6 +212,7 @@ func (c *Config) defaults() map[string]any {
 			"node.enrollmentToken":   "",
 			"node.heartbeatInterval": "5s",
 			"node.storage.path":      "data/runtime.db",
+			"node.storage.mysqlDSN":  "",
 		})
 	}
 	return values

@@ -2561,6 +2561,7 @@ func (x *NodeBootstrap) GetEnrollmentToken() string {
 type StorageConfiguration struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	MysqlDSN      *string                `protobuf:"bytes,2,opt,name=mysqlDSN,proto3,oneof" json:"mysqlDSN,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2598,6 +2599,13 @@ func (*StorageConfiguration) Descriptor() ([]byte, []int) {
 func (x *StorageConfiguration) GetPath() string {
 	if x != nil {
 		return x.Path
+	}
+	return ""
+}
+
+func (x *StorageConfiguration) GetMysqlDSN() string {
+	if x != nil && x.MysqlDSN != nil {
+		return *x.MysqlDSN
 	}
 	return ""
 }
@@ -2950,9 +2958,11 @@ const file_proto_core_v1alpha1_generated_proto_rawDesc = "" +
 	"\x0fenrollmentToken\x18\x06 \x01(\tB\x17\xca\xf3\x18\x0fenrollmentToken\xd0\xf3\x18\x01H\x02R\x0fenrollmentToken\x88\x01\x01B\a\n" +
 	"\x05_nameB\x14\n" +
 	"\x12_heartbeatIntervalB\x12\n" +
-	"\x10_enrollmentToken\"4\n" +
+	"\x10_enrollmentToken\"t\n" +
 	"\x14StorageConfiguration\x12\x1c\n" +
-	"\x04path\x18\x01 \x01(\tB\b\xca\xf3\x18\x04pathR\x04path:>\n" +
+	"\x04path\x18\x01 \x01(\tB\b\xca\xf3\x18\x04pathR\x04path\x121\n" +
+	"\bmysqlDSN\x18\x02 \x01(\tB\x10\xca\xf3\x18\bmysqlDSN\xd0\xf3\x18\x01H\x00R\bmysqlDSN\x88\x01\x01B\v\n" +
+	"\t_mysqlDSN:>\n" +
 	"\n" +
 	"config_key\x12\x1d.google.protobuf.FieldOptions\x18\xb9\x8e\x03 \x01(\tR\tconfigKey:>\n" +
 	"\n" +
@@ -3043,6 +3053,7 @@ func file_proto_core_v1alpha1_generated_proto_init() {
 	file_proto_core_v1alpha1_generated_proto_msgTypes[22].OneofWrappers = []any{}
 	file_proto_core_v1alpha1_generated_proto_msgTypes[23].OneofWrappers = []any{}
 	file_proto_core_v1alpha1_generated_proto_msgTypes[24].OneofWrappers = []any{}
+	file_proto_core_v1alpha1_generated_proto_msgTypes[25].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

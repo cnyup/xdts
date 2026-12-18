@@ -2,8 +2,10 @@ package node
 
 import (
 	"errors"
+	"slices"
 
 	"xdts.io/mysql/internal/engine"
+	"xdts.io/mysql/internal/engine/database"
 	"xdts.io/mysql/internal/transport"
 	metav1 "xdts.io/mysql/proto/meta/v1"
 	runtimev1alpha1 "xdts.io/mysql/proto/runtime/v1alpha1"
@@ -37,6 +39,11 @@ func (n *runtimeOwner) validateRuntimeConfiguration(cfg *runtimev1alpha1.Runtime
 		if err := engine.Validate(pc); err != nil {
 			return err
 		}
+		if n.config.GetStorage().GetMysqlDSN() != "" && slices.Contains(pc.Pipeline.LoadNodes, n.config.GetId()) {
+			if err := checkSharedLoadReceipts(pc); err != nil {
+				return err
+			}
+		}
 	}
 	for _, archive := range cfg.History {
 		if archive == nil {
@@ -47,6 +54,15 @@ func (n *runtimeOwner) validateRuntimeConfiguration(cfg *runtimev1alpha1.Runtime
 		}
 		if err := engine.Validate(archive.Config); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func checkSharedLoadReceipts(pc *runtimev1alpha1.PipelineConfig) error {
+	for _, pair := range pc.Pairs {
+		if pair.GetTarget().GetProperties()[database.AtomicReceiptSchemaProperty] == "" {
+			return errors.New("shared node storage requires atomic load receipts on its target databases")
 		}
 	}
 	return nil

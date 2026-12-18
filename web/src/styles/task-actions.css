@@ -1,0 +1,94 @@
+.task-detail,
+.task-empty {
+  display: grid;
+  gap: 16px;
+}
+
+.task-detail {
+  align-content: start;
+}
+
+.task-panel .task-empty {
+  justify-items: center;
+  padding: 0 18px 24px;
+  text-align: center;
+}
+
+.task-empty > .empty-state {
+  width: 100%;
+  padding-bottom: 0;
+}
+
+.task-panel .status-tabs [role='tablist'] {
+  flex-wrap: wrap;
+  column-gap: 20px;
+  row-gap: 0;
+}
+
+.task-detail .full-sync-progress {
+  min-width: 0;
+}
+
+.task-detail .badge,
+.task-panel .entity-name > .badge {
+  justify-self: start;
+}
+
+.task-panel .row-actions {
+  align-items: center;
+}
+
+.task-panel .entity-name .direction {
+  flex-wrap: wrap;
+}
+
+.metadata-path {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+
+.metadata-picker {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  gap: 8px;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.metadata-picker .button {
+  width: 100%;
+  height: auto;
+  justify-content: flex-start;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.metadata-picker svg {
+  flex: none;
+}
+
+.metadata-picker svg:last-child {
+  margin-left: auto;
+}
+
+.metadata-query {
+  justify-self: start;
+}
+
+.metadata-columns > div {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.role-grant-count {
+  margin-left: 10px;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.role-grant-group {
+  padding: 12px 16px 4px;
+}

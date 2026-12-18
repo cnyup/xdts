@@ -27,12 +27,6 @@
   margin-top: 66px;
 }
 .login-copy p {
-  font-weight: 600;
-  letter-spacing: 0.2em;
-  font-size: 11px;
-  color: #89d7c4;
-}
-.login-copy h1 {
   font-size: clamp(27px, 2.65vw, 49px);
   line-height: 1.4;
   font-weight: 620;
@@ -47,18 +41,9 @@
   mask-image: linear-gradient(transparent, #111 16%, #111 83%, transparent);
 }
 .scene-caption {
-  display: flex;
-  align-items: center;
-  gap: 22px;
   color: #b6dbd4;
   font-size: 13px;
   margin-top: 14px;
-}
-.scene-caption i {
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: #5d9f90;
 }
 .login-area {
   padding: 40px;
@@ -72,7 +57,7 @@
   display: none;
   margin-bottom: 50px;
 }
-.login-form h2 {
+.login-form h1 {
   font-weight: 670;
   color: var(--text-strong);
   font-size: 28px;

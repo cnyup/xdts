@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { ArrowRight, Eye, EyeOff, LockKeyhole, UserRound } from 'lucide-react'
 import { useConsole } from '../store'
@@ -11,11 +11,14 @@ export function Login() {
   const [password, setPassword] = useState('')
   const [paused, setPaused] = useState(false)
   const [visible, setVisible] = useState(false)
+  const passwordInput = useRef<HTMLInputElement>(null)
   const { login, busy, error } = useConsole()
-  function submit(event: FormEvent) {
+  async function submit(event: FormEvent) {
     event.preventDefault()
     setVisible(false)
-    void login(username, password).then(() => setPassword(''))
+    await login(username, password)
+    setPassword('')
+    if (!useConsole.getState().user) window.requestAnimationFrame(() => passwordInput.current?.focus())
   }
   return (
     <main className="login-layout">
@@ -25,26 +28,20 @@ export function Login() {
           XDTS
         </div>
         <div className="login-copy">
-          <p>MYSQL / DATA TRANSFER</p>
-          <h1>分布式数据同步平台</h1>
+          <p>MySQL 数据同步</p>
         </div>
         <LoginMesh />
         <div className="scene-caption">
-          <span>全量同步</span>
-          <i />
-          <span>增量复制</span>
-          <i />
-          <span>一致性校验</span>
           <FlowToggle paused={paused} onChange={setPaused} />
         </div>
       </section>
       <section className="login-area">
-        <form onSubmit={submit} className="login-form">
+        <form onSubmit={(event) => void submit(event)} className="login-form" aria-busy={busy}>
           <div className="wordmark">
             <img width="34" height="34" src="/assets/xdts.svg" alt="" />
             XDTS
           </div>
-          <h2>{text.loginTitle}</h2>
+          <h1>{text.loginTitle}</h1>
           <p>{text.loginDescription}</p>
           <label htmlFor="username">{text.username}</label>
           <div className="login-input">
@@ -64,6 +61,7 @@ export function Login() {
           <div className="login-input">
             <LockKeyhole size={18} />
             <input
+              ref={passwordInput}
               id="password"
               placeholder="请输入密码"
               type={visible ? 'text' : 'password'}
@@ -75,6 +73,7 @@ export function Login() {
             />
             <button
               type="button"
+              aria-controls="password"
               aria-label={visible ? '隐藏密码' : '显示密码'}
               className="icon-button"
               onClick={() => setVisible(!visible)}

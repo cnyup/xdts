@@ -138,7 +138,9 @@ func (m *Manager) dispatchRequest(req *runtimev1alpha1.Request, expected *uint64
 	if req.Resource == "consistency-checks/run" {
 		return m.handleConsistencyRun(req)
 	}
-	if expected != nil && (req.Method == http.MethodPut || req.Resource == "roles" || req.Resource == "nodes/commands") && m.state.Snapshot.Revision != *expected {
+	// A console draft may have been created for a stopped channel that has since started.
+	creatingPipeline := req.Method == http.MethodPost && req.Resource == "pipelines"
+	if expected != nil && (req.Method == http.MethodPut || creatingPipeline || req.Resource == "roles" || req.Resource == "nodes/commands") && m.state.Snapshot.Revision != *expected {
 		return resources.Failure(http.StatusConflict, "configuration revision conflict"), false
 	}
 	return m.handleWriteRequest(req)

@@ -55,13 +55,13 @@ func (s *Scope) ClearPending(ctx context.Context, job string) error {
 }
 
 // AppendPending checks sequence continuity and the byte limit before inserting a transaction.
-func (s *SQLite) AppendPending(ctx context.Context, job string, seq int64, body []byte, limit int64) error {
+func (s *Runtime) AppendPending(ctx context.Context, job string, seq int64, body []byte, limit int64) error {
 	if len(body) == 0 || job == "" {
 		return errors.New("invalid pending event")
 	}
-	return s.orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return s.transaction(ctx, func(tx *gorm.DB) error {
 		var last, used int64
-		if err := tx.Raw("SELECT COALESCE(MAX(seq),0), COALESCE(MAX(total_bytes),0) FROM (SELECT seq,total_bytes FROM pending_events WHERE job=? ORDER BY seq DESC LIMIT 1)", job).Row().Scan(&last, &used); err != nil {
+		if err := tx.Raw("SELECT COALESCE(MAX(seq),0), COALESCE(MAX(total_bytes),0) FROM (SELECT seq,total_bytes FROM pending_events WHERE job=? ORDER BY seq DESC LIMIT 1) AS pending_tail", job).Row().Scan(&last, &used); err != nil {
 			return err
 		}
 		if seq != last+1 {
@@ -75,13 +75,17 @@ func (s *SQLite) AppendPending(ctx context.Context, job string, seq int64, body 
 }
 
 // ReadPending returns a transaction without removing it from the queue.
-func (s *SQLite) ReadPending(ctx context.Context, job string, seq int64) ([]byte, error) {
+func (s *Runtime) ReadPending(ctx context.Context, job string, seq int64) ([]byte, error) {
 	var body []byte
-	err := s.orm.WithContext(ctx).Raw("SELECT body FROM pending_events WHERE job=? AND seq=?", job, seq).Row().Scan(&body)
+	err := s.withORM(ctx, func(db *gorm.DB) error {
+		return db.Raw("SELECT body FROM pending_events WHERE job=? AND seq=?", job, seq).Row().Scan(&body)
+	})
 	return body, err
 }
 
 // ClearPending removes all queued transactions for a single job.
-func (s *SQLite) ClearPending(ctx context.Context, job string) error {
-	return s.orm.WithContext(ctx).Exec("DELETE FROM pending_events WHERE job=?", job).Error
+func (s *Runtime) ClearPending(ctx context.Context, job string) error {
+	return s.withORM(ctx, func(db *gorm.DB) error {
+		return db.Exec("DELETE FROM pending_events WHERE job=?", job).Error
+	})
 }

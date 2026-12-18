@@ -58,6 +58,7 @@ func (r responseMessage) owned() responseMessage {
 	r.cfg = copyMessage(r.cfg)
 	r.position = iproto.CloneMessage(r.position)
 	r.pending = iproto.CloneMessage(r.pending)
+	r.batch = copyMessage(r.batch)
 	r.control = iproto.CloneMessage(r.control)
 	r.receiptCompletion = copyMessage(r.receiptCompletion)
 	r.fullSync = *r.fullSync.DeepCopy()

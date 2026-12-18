@@ -94,6 +94,9 @@ func (n *runtimeOwner) checkCommandReceiptLoad(batch *datav1alpha1.DataBatch) (b
 	if batch.SnapshotGeneration != 0 && batch.SnapshotGeneration != checkpoint.SnapshotGeneration {
 		return false, transport.Permanent(errors.New("command batch has different snapshot generation"))
 	}
+	if engine.CatchupReceiptPassed(checkpoint, batch, positionAtLeast) {
+		return false, nil
+	}
 	proof, err := n.receiptJobDone(batch.PipelineId)
 	if err != nil {
 		return false, err

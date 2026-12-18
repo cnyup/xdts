@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -65,6 +66,7 @@ type requestMessage struct {
 	deferredIDs      []string
 	fullSync         FullSyncManifest
 	fullSyncBatchID  string
+	fullSyncSequence uint64
 	checkpointBodies [][]byte
 	accepted         chan responseMessage
 	controlWait      chan responseMessage
@@ -92,6 +94,7 @@ type responseMessage struct {
 	configuration     pipelineConfigurationProgress
 	applied           bool
 	fullSync          FullSyncManifest
+	batch             *datav1alpha1.DataBatch
 	generationFloor   uint64
 	window            []*datav1alpha1.DataBatch
 	control           *runtimev1alpha1.PipelineControl
@@ -143,6 +146,9 @@ type runtimeOwner struct {
 	executionFailure error
 	startupDone      chan struct{}
 	pipelineWorkers  int64
+
+	cleaningFullSync     atomic.Bool
+	fullSyncCleanupAfter time.Time
 
 	topologyInFlight    bool
 	topologyCheckedAt   time.Time
@@ -1118,6 +1124,11 @@ func (n *runtimeOwner) helloPayload() *runtimev1alpha1.Hello {
 		runtimev1alpha1.CapabilityAtomicLoadReceipt,
 		runtimev1alpha1.CapabilityAtomicReceiptGC,
 		runtimev1alpha1.CapabilityAtomicCommandReceiptGC,
+	}
+	if _, ok := n.store.(store.KeyRangeLister); ok {
+		if _, ok := n.store.(store.Transactor); ok {
+			capabilities = append(capabilities, runtimev1alpha1.CapabilityConsistentSnapshotResume)
+		}
 	}
 	return &runtimev1alpha1.Hello{Name: n.config.GetName(), Revision: n.state.Config.Revision, Version: "xdts-go-v1", System: &corev1alpha1.SystemInfo{Os: runtime.GOOS, Architecture: runtime.GOARCH, Cpus: int64(runtime.NumCPU()), Goroutines: int64(runtime.NumGoroutine()), HeapAlloc: memory.HeapAlloc, HeapSys: memory.HeapSys, UptimeSeconds: int64(time.Since(n.startedAt).Seconds()), Workers: workers + n.pipelineWorkers, Version: "xdts-go-v1", Capabilities: capabilities}}
 }

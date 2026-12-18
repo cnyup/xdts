@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 // Barrierer is implemented by stores that commit without waiting for the disk.
@@ -47,7 +49,12 @@ type barrierGate struct {
 // Barrier returns when everything that was committed to the database before the call is on stable
 // storage. It returns early, with the error of the context, for a caller that stops waiting; the sync
 // goes on for the others.
-func (s *SQLite) Barrier(ctx context.Context) error {
+func (s *Runtime) Barrier(ctx context.Context) error {
+	if s.shared != nil {
+		// MySQL already flushes committed transactions. Verify that this
+		// process still owns the schema before acknowledging them.
+		return s.shared.Transaction(ctx, func(*gorm.DB) error { return nil })
+	}
 	done := make(chan error, 1)
 	s.barrier.lock.Lock()
 	s.barrier.waiting = append(s.barrier.waiting, done)
@@ -67,7 +74,7 @@ func (s *SQLite) Barrier(ctx context.Context) error {
 
 // syncWaiting syncs for the callers that are waiting, and again for the ones that came while it did,
 // until there are none.
-func (s *SQLite) syncWaiting() {
+func (s *Runtime) syncWaiting() {
 	for {
 		s.barrier.lock.Lock()
 		batch := s.barrier.waiting
@@ -88,7 +95,7 @@ func (s *SQLite) syncWaiting() {
 // syncLog makes one commit with the strongest setting, on the connection that all other commits use.
 // The setting is returned to the configured one on the way out, so that the commits that follow are
 // not made slower by it.
-func (s *SQLite) syncLog() error {
+func (s *Runtime) syncLog() error {
 	ctx, cancel := context.WithTimeout(context.Background(), barrierTimeout)
 	defer cancel()
 	sqlDB, err := s.orm.DB()

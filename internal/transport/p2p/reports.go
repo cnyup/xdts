@@ -300,6 +300,10 @@ func prepareReportStream(tx *gorm.DB, nodeID string) error {
 	if err := tx.AutoMigrate(&reportRow{}, &reportStreamRow{}, &reportReceiptRow{}); err != nil {
 		return err
 	}
+	return initializeReportStream(tx, nodeID)
+}
+
+func initializeReportStream(tx *gorm.DB, nodeID string) error {
 	var stream reportStreamRow
 	err := tx.First(&stream, "id = ?", 1).Error
 	if err == nil {

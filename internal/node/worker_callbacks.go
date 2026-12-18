@@ -2,12 +2,14 @@ package node
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"xdts.io/mysql/internal/node/journal"
 	"xdts.io/mysql/internal/node/source"
 	stagetask "xdts.io/mysql/internal/node/stage"
 	workermodel "xdts.io/mysql/internal/node/worker"
+	"xdts.io/mysql/internal/store"
 	"xdts.io/mysql/internal/transport"
 	datav1alpha1 "xdts.io/mysql/proto/data/v1alpha1"
 	runtimev1alpha1 "xdts.io/mysql/proto/runtime/v1alpha1"
@@ -22,7 +24,23 @@ func (n *runtimeOwner) lookupWorker(ctx context.Context, pipeline string, revisi
 }
 
 func (n *runtimeOwner) stageCallbacks() stagetask.Callbacks {
+	var beforeLoad func(context.Context, *runtimev1alpha1.PipelineConfig) error
+	if n.config.GetStorage().GetMysqlDSN() != "" {
+		beforeLoad = func(ctx context.Context, pc *runtimev1alpha1.PipelineConfig) error {
+			// Deliveries may use archived runtime configuration. Check the
+			// exact revision that will write, as well as current ownership.
+			if err := checkSharedLoadReceipts(pc); err != nil {
+				return err
+			}
+			barrier, ok := n.store.(store.Barrierer)
+			if !ok {
+				return errors.New("shared load requires an ownership barrier")
+			}
+			return barrier.Barrier(ctx)
+		}
+	}
 	return stagetask.Callbacks{
+		BeforeLoad: beforeLoad,
 		Lookup: func(ctx context.Context, pipeline string, revision uint64) (workermodel.View, error) {
 			result := n.submit(ctx, requestMessage{kind: "stage-config", pipeline: pipeline, revision: revision})
 			return result.viewForWorker(), result.err

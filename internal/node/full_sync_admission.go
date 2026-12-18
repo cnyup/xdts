@@ -56,7 +56,8 @@ func (state FullSyncManifest) validateAdmissions(cmd *runtimev1alpha1.Command, p
 		return nil
 	}
 	if !cmd.GetSnapshotResume() || state.SnapshotGeneration == 0 || !state.resumable(true, cmd.Id, pc.Pipeline.Id, state.Revision, pc.Pipeline.Parameters.PositionEpoch) ||
-		pc.Pipeline.Parameters.FullsyncMode == "consistent_snapshot" || len(state.Admissions) > int(max(1, pc.Pipeline.Parameters.Parallelism))+1 {
+		pc.Pipeline.Parameters.FullsyncMode == "consistent_snapshot" && (!materializedFullSync(cmd, pc) || state.High == "") ||
+		len(state.Admissions) > int(max(1, pc.Pipeline.Parameters.Parallelism))+1 {
 		return errors.New("invalid persisted full sync admissions")
 	}
 	seen := make(map[string]bool, len(state.Admissions))
@@ -148,8 +149,12 @@ func (n *runtimeOwner) admitFullSyncBatch(request requestMessage, cmd *runtimev1
 func (n *runtimeOwner) prepareFullSyncExtract(pc *runtimev1alpha1.PipelineConfig, batch *datav1alpha1.DataBatch) (FullSyncManifest, []store.Item, error) {
 	state, exists := n.state.FullSync[batch.FullSyncId]
 	replay := state.ReplayResume && state.Progress.GetStage() == "REPLAYING"
-	if !replay && (batch.GetSnapshotGeneration() == 0 || !pc.HasLuaMappings()) {
+	staged := materializedFullSync(n.state.Commands[batch.FullSyncId], pc) && !replay
+	if !replay && !staged && (batch.GetSnapshotGeneration() == 0 || !pc.HasLuaMappings()) {
 		return FullSyncManifest{}, nil, nil
+	}
+	if staged && (state.Progress.GetStage() != "STREAMING" || state.High == "" || batch.GetSnapshotGeneration() == 0) {
+		return FullSyncManifest{}, nil, errors.New("consistent snapshot is not sealed")
 	}
 	control := n.state.Controls[batch.PipelineId]
 	if !exists || state.CommandID != batch.FullSyncId || state.PipelineID != batch.PipelineId || state.Epoch != batch.Epoch ||
@@ -186,6 +191,9 @@ func (n *runtimeOwner) prepareFullSyncExtract(pc *runtimev1alpha1.PipelineConfig
 		if err != nil {
 			return FullSyncManifest{}, nil, err
 		}
+		if staged {
+			stored.Position = archive.Position.DeepCopy()
+		}
 		if !proto.Equal(stored, archive) {
 			return FullSyncManifest{}, nil, errors.New("full sync Extract output differs from the published batch")
 		}
@@ -213,21 +221,28 @@ func (n *runtimeOwner) loadFullSyncAdmission(state FullSyncManifest, admission F
 	if err != nil {
 		return nil, err
 	}
+	if err := validateFullSyncAdmissionBody(state, admission, batch); err != nil {
+		return nil, err
+	}
+	return batch, nil
+}
+
+func validateFullSyncAdmissionBody(state FullSyncManifest, admission FullSyncAdmission, batch *datav1alpha1.DataBatch) error {
 	generation := state.SnapshotGeneration
 	if admission.ReplayPosition != nil {
 		generation = 0
 	}
 	if batch.GetId() != admission.BatchID || batch.GetFullSyncId() != state.CommandID || batch.GetPipelineId() != state.PipelineID ||
 		batch.GetSnapshotGeneration() != generation || batch.GetRevision() != state.Revision {
-		return nil, errors.New("full sync admission body does not match its manifest")
+		return errors.New("full sync admission body does not match its manifest")
 	}
 	rows := uint64(len(batch.Events))
 	if admission.Extracted {
 		if batch.Stage != "transform" || rows > admission.Rows {
-			return nil, errors.New("invalid persisted full sync Extract output")
+			return errors.New("invalid persisted full sync Extract output")
 		}
 	} else if batch.Stage != "" || rows != admission.Rows {
-		return nil, errors.New("invalid persisted full sync raw batch")
+		return errors.New("invalid persisted full sync raw batch")
 	}
-	return batch, nil
+	return nil
 }

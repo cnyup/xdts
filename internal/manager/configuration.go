@@ -816,7 +816,7 @@ func (m *Manager) handleCommandRequest(req *runtimev1alpha1.Request) (*runtimev1
 						_, err = m.fullSyncAutoStartChannel(p)
 					}
 					if err == nil {
-						cmd.SnapshotResume = m.snapshotResumeEnabled(p, commandRevision)
+						cmd.SnapshotResume = m.snapshotResumeEnabled(p, commandRevision, cmd.FullSyncCompletion != "")
 					}
 				case isKeyAction(cmd.Action):
 					commandRevision, err = m.ensureKeyCommandReady(p, cmd.Action)

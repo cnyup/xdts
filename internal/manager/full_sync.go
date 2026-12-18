@@ -24,8 +24,9 @@ var errFullSyncConflict = errors.New("wait for the running full sync or key comm
 
 // snapshotResumeEnabled negotiates once for the command. Every worker must
 // understand the snapshot lineage, including the loader that collects receipts.
-func (m *Manager) snapshotResumeEnabled(pipeline *corev1alpha1.Pipeline, revision uint64) bool {
-	if pipeline.GetParameters().GetFullsyncMode() == "consistent_snapshot" {
+func (m *Manager) snapshotResumeEnabled(pipeline *corev1alpha1.Pipeline, revision uint64, bounded bool) bool {
+	consistent := pipeline.GetParameters().GetFullsyncMode() == "consistent_snapshot"
+	if consistent && !bounded {
 		return false
 	}
 	config := m.configurationAt(pipeline.Id, revision).GetConfig()
@@ -38,11 +39,13 @@ func (m *Manager) snapshotResumeEnabled(pipeline *corev1alpha1.Pipeline, revisio
 	usesLua := config.HasLuaMappings()
 	for _, id := range pipelineNodes(pipeline) {
 		// The selector also runs Extract and must save its Lua output before sending it.
-		requireLuaResume := usesLua && slices.Contains(pipeline.SelectNodes, id)
+		selector := slices.Contains(pipeline.SelectNodes, id)
+		requireLuaResume := usesLua && selector
 		if !slices.ContainsFunc(m.state.Snapshot.Nodes, func(node *corev1alpha1.Node) bool {
 			capabilities := node.GetSystem().GetCapabilities()
 			return node.GetId() == id && slices.Contains(capabilities, runtimev1alpha1.CapabilitySnapshotResume) &&
-				(!requireLuaResume || slices.Contains(capabilities, runtimev1alpha1.CapabilitySnapshotResumeLua))
+				(!requireLuaResume || slices.Contains(capabilities, runtimev1alpha1.CapabilitySnapshotResumeLua)) &&
+				(!consistent || !selector || slices.Contains(capabilities, runtimev1alpha1.CapabilityConsistentSnapshotResume))
 		}) {
 			return false
 		}

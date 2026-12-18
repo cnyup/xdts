@@ -45,7 +45,16 @@ type reportDrops struct {
 
 // startReportSpool verifies stream ownership and refreshes storage usage within a time budget.
 func (box *inbox) startReportSpool(ctx context.Context, nodeID string) error {
-	if err := box.db.Transaction(ctx, func(tx *gorm.DB) error { return prepareReportStream(tx, nodeID) }); err != nil {
+	initialize := prepareReportStream
+	if box.initialize != nil {
+		if err := box.initialize(ctx, func(db *gorm.DB) error {
+			return db.Set("gorm:table_options", "ENGINE=InnoDB").AutoMigrate(&reportRow{}, &reportStreamRow{}, &reportReceiptRow{})
+		}); err != nil {
+			return err
+		}
+		initialize = initializeReportStream
+	}
+	if err := box.db.Transaction(ctx, func(tx *gorm.DB) error { return initialize(tx, nodeID) }); err != nil {
 		return err
 	}
 	return box.countReportSpoolWithin(reportSpoolCountBudget)
@@ -156,8 +165,15 @@ func reportDropOrder() []string {
 // reportsCost sums the estimated storage cost of matching reports.
 func reportsCost(tx *gorm.DB, condition string, args ...any) (int64, error) {
 	var cost int64
-	err := tx.Model(&reportRow{}).Select("COALESCE(SUM("+reportCostSQL+"), 0)", reportRowOverhead, reportPageShareMax).Where(condition, args...).Scan(&cost).Error
+	err := tx.Model(&reportRow{}).Select("COALESCE(SUM("+reportCostExpression(tx)+"), 0)", reportRowOverhead, reportPageShareMax).Where(condition, args...).Scan(&cost).Error
 	return cost, err
+}
+
+func reportCostExpression(tx *gorm.DB) string {
+	if tx.Dialector.Name() == "mysql" {
+		return "LENGTH(body) + ? + LEAST(LENGTH(body) DIV 4, ?)"
+	}
+	return reportCostSQL
 }
 
 // countReportSpool brings the size that the stream keeps of the spool in line with the reports
@@ -181,7 +197,7 @@ func countReportSpoolBy(tx *gorm.DB, chunk int) error {
 			Reports      int
 		}
 		query := "SELECT COALESCE(SUM(cost), 0) AS cost, COALESCE(MAX(sequence), 0) AS last_sequence, COUNT(*) AS reports FROM " +
-			"(SELECT sequence, " + reportCostSQL + " AS cost FROM " + (reportRow{}).TableName() + " WHERE sequence > ? ORDER BY sequence LIMIT ?)"
+			"(SELECT sequence, " + reportCostExpression(tx) + " AS cost FROM " + (reportRow{}).TableName() + " WHERE sequence > ? ORDER BY sequence LIMIT ?) AS spool_page"
 		if err := tx.Raw(query, reportRowOverhead, reportPageShareMax, after, chunk).Scan(&read).Error; err != nil {
 			return err
 		}
@@ -194,8 +210,13 @@ func countReportSpoolBy(tx *gorm.DB, chunk int) error {
 	return tx.Model(&reportStreamRow{}).Where("id = ?", 1).Update("bytes", cost).Error
 }
 
-// usedDatabaseBytes returns the size of allocated SQLite pages excluding the free list.
+// usedDatabaseBytes estimates the size occupied by the runtime database.
 func usedDatabaseBytes(tx *gorm.DB) (int64, error) {
+	if tx.Dialector.Name() == "mysql" {
+		var size int64
+		err := tx.Raw("SELECT COALESCE(SUM(DATA_LENGTH+INDEX_LENGTH), 0) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()").Scan(&size).Error
+		return size, err
+	}
 	var pages, free, size int64
 	for pragma, into := range map[string]*int64{"page_count": &pages, "freelist_count": &free, "page_size": &size} {
 		if err := tx.Raw("PRAGMA " + pragma).Scan(into).Error; err != nil {

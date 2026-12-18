@@ -1,6 +1,8 @@
 package node
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"testing"
 
 	"xdts.io/mysql/internal/engine/database"
@@ -43,6 +45,34 @@ func TestAtomicReceiptReplayUsesDurableCheckpoint(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCatchupReceiptLoadIsFencedByItsTrueGTIDAndDurableBarrier(t *testing.T) {
+	const sid = "1c83f4e3-f3ac-11e5-8d18-00163e1fac98"
+	checkpoint := &runtime.PipelineControl{PipelineId: "pipe", SourceId: "source", Generation: 2, Leadership: "lease",
+		Initialized: true, BatchId: "replay", Position: &core.Position{Gtid: sid + ":1-5"}}
+	n := &runtimeOwner{
+		persisted:          RuntimeState{Controls: map[string]*runtime.PipelineControl{"pipe": checkpoint}},
+		state:              RuntimeState{Controls: map[string]*runtime.PipelineControl{"pipe": checkpoint.DeepCopy()}},
+		receiptCompletions: map[string]*runtime.PipelineControl{"pipe": nil},
+	}
+	gtid := sid + ":6"
+	transaction := fmt.Sprintf("%x", sha256.Sum256([]byte("pipe\x00source\x00"+gtid)))
+	batch := &data.DataBatch{Id: "replay", FullSyncId: "command", PipelineId: "pipe", Generation: checkpoint.Generation,
+		Leadership: checkpoint.Leadership, Position: checkpoint.Position.DeepCopy(),
+		Events: []*data.RowEvent{{SourceGtid: gtid, TransactionId: transaction}}}
+	assertReady := func(want bool) {
+		t.Helper()
+		if ready, err := n.checkCommandReceiptLoad(batch); ready != want || err != nil {
+			t.Fatalf("catch-up load eligibility = %t, %v, want %t", ready, err, want)
+		}
+	}
+	n.state.Controls["pipe"].Position.Gtid = sid + ":1-6"
+	assertReady(true) // The owner has not persisted a newer checkpoint yet.
+	checkpoint.Position.Gtid = sid + ":1-5:7"
+	assertReady(true)
+	checkpoint.Position.Gtid = sid + ":1-6"
+	assertReady(false) // The durable checkpoint allows collection without command GC.
 }
 
 func TestCommandReceiptCompletionFencesOnlyTheDurablyClosedJob(t *testing.T) {

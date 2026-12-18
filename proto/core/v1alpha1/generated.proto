@@ -348,4 +348,5 @@ message NodeBootstrap {
 
 message StorageConfiguration {
   string path = 1 [(config_key) = "path"];
+  optional string mysqlDSN = 2 [(config_key) = "mysqlDSN", (omit_empty) = true];
 }

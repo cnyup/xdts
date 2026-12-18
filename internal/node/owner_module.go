@@ -197,6 +197,7 @@ func (n *runtimeOwner) drainPublicationResults() {
 
 func (n *runtimeOwner) pipelineTick(ctx context.Context) {
 	n.expireDeferredControls(time.Now())
+	n.collectFullSyncStages(ctx)
 	if n.executionFailure != nil {
 		if len(n.retiring) > 0 {
 			return // The current transition will retry after the old workers join.

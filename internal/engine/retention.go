@@ -147,11 +147,12 @@ func (m batchManifest) deletions(pipeline string) []store.Item {
 // them. Its lock protects the node-local index and manifests. The engine writes the records
 // themselves.
 type Retention struct {
-	lock     sync.Mutex
-	records  Store
-	atomic   store.Transactor
-	order    PositionOrder
-	warnedAt time.Time
+	lock         sync.Mutex
+	records      Store
+	atomic       store.Transactor
+	order        PositionOrder
+	warnedAt     time.Time
+	catchupScans map[string]string
 }
 
 // register names rows and ddl as records of batch, before any of them is saved. A batch that is
@@ -300,7 +301,10 @@ func (e *Engine) retain(batch *datav1alpha1.DataBatch, groups []weightedGroup) e
 		return nil
 	}
 	if batch.FullSyncId != "" {
-		return e.retainAtomicCommandReceipts(batch, groups)
+		if err := e.retainAtomicCommandReceipts(batch, groups); err != nil {
+			return err
+		}
+		return e.retainCatchupReceipts(batch, groups)
 	}
 	var rows, ddl []string
 	var receipts []atomicReceiptRef

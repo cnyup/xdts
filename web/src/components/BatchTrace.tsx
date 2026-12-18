@@ -5,17 +5,9 @@ import { formatDate } from '../format'
 import type { LogRecord } from '../model'
 import { referenceLabel } from '../schema'
 import { useHistoryQuery } from '../history'
+import { traceStages } from '../diagnostics'
 import { Modal, Pagination } from './UI'
 
-const stages: Record<string, string> = {
-  extract: '采集与过滤',
-  dispatch: '投递入队',
-  transform: '目标转换',
-  load: '目标写入',
-  checkpoint: '位点保存',
-  transform_journal: '转换记录',
-  load_journal: '写入记录',
-}
 const outcomes: Record<string, string> = {
   started: '开始',
   completed: '完成',
@@ -27,7 +19,7 @@ const outcomes: Record<string, string> = {
 
 function phase(log: LogRecord) {
   const f = log.fields ?? {}
-  return f.dry_run === 'true' ? '写入试运行' : Object.hasOwn(stages, f.stage ?? '') ? stages[f.stage!] : f.stage
+  return f.dry_run === 'true' ? '写入试运行' : traceStages.find(({ value }) => value === f.stage)?.label ?? f.stage
 }
 
 function elapsed(us?: string) {
@@ -105,7 +97,7 @@ export function BatchTrace({ log, onClose }: { log: LogRecord; onClose: () => vo
   return (
     <Modal
       drawer
-      title="ETL 批次追踪"
+      title="批次追踪"
       description={referenceLabel(snapshot, 'pipelines', log.pipeline_id)}
       onClose={onClose}
     >
@@ -126,9 +118,6 @@ export function BatchTrace({ log, onClose }: { log: LogRecord; onClose: () => vo
             刷新追踪
           </button>
         </div>
-        <p className="trace-caption">
-          按管道和批次跨节点查询，显示保留期内的记录。时间来自各节点，部分日志可能尚未上报。
-        </p>
         {history.error && (
           <p role="alert" className="form-error">
             {history.error}
@@ -162,6 +151,7 @@ export function BatchTrace({ log, onClose }: { log: LogRecord; onClose: () => vo
                   {f.apply_delay_ms && <span>应用 {f.apply_delay_ms} ms</span>}
                 </div>
                 {f.error_code && <p className="form-error mono">{f.error_code}</p>}
+                {(f.reason || f.error_reason) && <p className="wrap">{f.reason || f.error_reason}</p>}
                 {f.binlog_file && (
                   <p className="mono wrap">
                     {f.binlog_file}:{f.binlog_pos}

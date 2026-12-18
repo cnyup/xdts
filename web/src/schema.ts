@@ -60,7 +60,7 @@ export const definitions: Record<Resource, ResourceDefinition> = {
     { path: 'parameters.poll_interval_ms', label: text.pollInterval, kind: 'number', min: 10, max: 60000, required: true, section: text.execution },
     { path: 'parameters.retry_limit', label: text.retryLimit, kind: 'number', min: 0, max: 100, required: true, section: text.execution },
     { path: 'parameters.conflict_policy', label: text.conflictPolicy, kind: 'select', options: ['UPSERT', 'STRICT', 'ERROR', 'IGNORE', 'OVERWRITE', 'LUA'], hint: '仅 UPSERT 支持全量。覆盖模式会删除主键匹配行并执行 REPLACE，可能影响其他唯一键和外键。Lua 需要冲突钩子。', section: text.execution },
-    { path: 'parameters.server_id', label: text.serverID, kind: 'number', min: 1, max: 4294967295, required: true, section: text.execution },
+    { path: 'parameters.server_id', label: text.serverID, kind: 'number', min: 1, max: 4294967295, required: true, hint: '新建时自动分配，可按 MySQL 复制拓扑调整。', section: text.execution },
     { path: 'parameters.max_events_per_second', label: '单边限速（事件/秒）', kind: 'number', min: 0, max: 1000000000, section: text.execution, hint: '按完整事务限速，0 表示不限速' },
     { path: 'parameters.max_write_qps', label: '目标端写入 QPS', kind: 'number', min: 0, max: 1000000000, section: text.execution, hint: '限制每条管道的 DML 语句频率，0 表示不限速' },
     { path: 'parameters.full_column_match', label: '允许无主键表全列匹配', kind: 'boolean', section: text.execution, hint: '需要 ROW 和完整行镜像，可能全表扫描。重复行无法区分，全量需选择一致性快照。' },
@@ -100,7 +100,7 @@ const defaults = {
   nodes: { id: '', name: '', description: '', enabled: true, advertise: '', listen: ':8082', status: '', last_seen: '', config_revision: 0 },
   sources: { id: '', node_id: '', name: '', host: '', port: 3306, username: '', password: '', charset: 'utf8mb4', tls: false, description: '', properties: {} },
   channels: { id: '', name: '', description: '', status: 'STOP', sync_mode: 'FIELD', sync_consistency: 'BASE', enable_remedy: false, remedy_delay_seconds: 60 },
-  pipelines: { id: '', name: '', channel_id: '', source_id: '', target_id: '', mapping_ids: [], description: '', select_nodes: [], extract_nodes: [], load_nodes: [], parameters: { full_column_match: false, max_write_qps: 0, max_events_per_second: 0, fullsync_mode: 'segmented_replay', pending_max_bytes: 0, fullsync_rows_per_second: 0, skip_select_exception: false, skip_load_exception: false, skip_ddl_exception: false, skip_no_row: false, use_table_transform: false, load_batch_size: 50, position_epoch: 0, dry_run: false, home: false, selector_mode: 'BINLOG', batch_size: 1000, parallelism: 1, poll_interval_ms: 1000, retry_limit: 3, sync_ddl: false, conflict_policy: 'UPSERT', server_id: 1001, start_position: { file: '', offset: 4, gtid: '' } } },
+  pipelines: { id: '', name: '', channel_id: '', source_id: '', target_id: '', mapping_ids: [], description: '', select_nodes: [], extract_nodes: [], load_nodes: [], parameters: { full_column_match: false, max_write_qps: 0, max_events_per_second: 0, fullsync_mode: 'segmented_replay', pending_max_bytes: 0, fullsync_rows_per_second: 0, skip_select_exception: false, skip_load_exception: false, skip_ddl_exception: false, skip_no_row: false, use_table_transform: false, load_batch_size: 50, position_epoch: 0, dry_run: false, home: false, selector_mode: 'BINLOG', batch_size: 1000, parallelism: 1, poll_interval_ms: 1000, retry_limit: 3, sync_ddl: false, conflict_policy: 'UPSERT', server_id: 0, start_position: { file: '', offset: 4, gtid: '' } } },
   mappings: { ...defaultMappingRule(), name: '' },
   users: { id: '', username: '', password: '', role: 'VIEWER', real_name: '', department: '', enabled: true },
   alarm_rules: defaultAlarmRule(),
@@ -115,13 +115,27 @@ export function normalizePairTables(pair: DataMediaPair): DataMediaPair {
   return { ...pair, source_table: { ...pair.source_table, name: pair.source_table.name || '*' }, target_table: { ...pair.target_table, name: pair.target_table.name || '*' } }
 }
 
-function singleMediaName(name: string): boolean {
+export function suggestResourceName(label: string, names: readonly string[], maxBytes = 512): string {
+  if (!label) return ''
+  const reserved = new Set(names.map((name) => name.trim().toLowerCase()))
+  const bytes = new TextEncoder().encode(label)
+  const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
+  for (let candidate = 1; ; candidate++) {
+    const suffix = candidate === 1 ? '' : ` (${candidate})`
+    let limit = Math.min(bytes.length, maxBytes - suffix.length)
+    while (limit < bytes.length && ((bytes[limit] ?? 0) & 0xc0) === 0x80) limit--
+    const name = decoder.decode(bytes.subarray(0, limit)).trimEnd() + suffix
+    if (!reserved.has(name.toLowerCase())) return name
+  }
+}
+
+export function exactMediaName(name: string): boolean {
   // 服务端将含正则运算符（包括 $）的名称按模式处理。
   return /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(name)
 }
 
 export function isSingleTablePair(pair: DataMediaPair): boolean {
-  return singleMediaName(pair.source_table.schema) && singleMediaName(pair.source_table.name)
+  return exactMediaName(pair.source_table.schema) && exactMediaName(pair.source_table.name)
 }
 
 export function mappingNames(pair: DataMediaPair) {
@@ -141,7 +155,7 @@ function previewMediaName(source: string, target: string, placeholder: string): 
 export function singleTableEntity(base: DataMediaPair): DataMediaPair {
   const pair = defaultMappingRule()
   return { ...pair,
-    source_table: { ...pair.source_table, schema: singleMediaName(base.source_table.schema) ? base.source_table.schema : '', name: '' },
+    source_table: { ...pair.source_table, schema: exactMediaName(base.source_table.schema) ? base.source_table.schema : '', name: '' },
     target_table: { ...pair.target_table, schema: base.target_table.schema } }
 }
 
@@ -247,7 +261,7 @@ export function validateMappingRule(pair: DataMediaPair): string {
   }
   const targets = new Map<string, string>()
   for (const column of pair.columns ?? []) {
-    if (!singleMediaName(column.source_table) || !singleMediaName(column.target_table)) return text.columnTableRequired
+    if (!exactMediaName(column.source_table) || !exactMediaName(column.target_table)) return text.columnTableRequired
     const key = column.source_table.toLocaleLowerCase(), target = column.target_table.toLocaleLowerCase()
     if (targets.has(key) && targets.get(key) !== target) return text.columnTableConflict
     targets.set(key, target)

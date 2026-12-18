@@ -9,41 +9,21 @@ import { formatDate, formatNumber } from '../format'
 import { text } from '../i18n'
 import { FilterSelect, ResetFilters, SearchField } from './Filters'
 import { PagedTable } from './Telemetry'
-import { Badge, Empty, Modal } from './UI'
+import { Badge, Modal, TableValue } from './UI'
 import type { TableColumn } from './UI'
 
-const columns: TableColumn<Route>[] = [
-  { title: '对端标识', render: (route) => <span className="mono wrap">{route.peer_id}</span> },
-  {
-    title: 'Device ID',
-    render: (route) =>
-      route.device_id ? (
-        <details>
-          <summary>{route.device_id.slice(0, 10)}…</summary>
-          <span className="mono wrap">{route.device_id}</span>
-        </details>
-      ) : (
-        '—'
-      ),
-  },
-  { title: '发现来源', render: (route) => (route.lan ? '局域网' : route.global ? '全局发现' : '授权目录') },
-  {
-    title: '中继负载',
-    render: (route) =>
-      route.capacity ? (route.relay_only ? '专用 ' : '') + route.active + ' / ' + route.capacity : '—',
-  },
-  { title: '连接方式', render: (route) => <Badge value={route.mode} /> },
-  { title: '中继节点', render: (route) => <span className="mono wrap">{route.via || '—'}</span> },
-  { title: '数据流', render: (route) => formatNumber(route.streams) },
-  { title: '端到端 RTT（ms）', render: (route) => (route.mode === 'offline' ? '—' : formatNumber(route.rtt_ms)) },
-  { title: '重试次数', render: (route) => formatNumber(route.retries) },
-]
+function discoveryLabel(route: Route) {
+  return route.lan ? '局域网' : route.global ? '全局发现' : '授权目录'
+}
 
 export function TransportPage() {
   const routes = useConsole((s) => s.view === 'manager')
+  const snapshot = useConsole((s) => s.snapshot)
+  const navigate = useConsole((s) => s.navigate)
   const [help, setHelp] = useState(false)
   const [mode, setMode] = useState('')
   const [search, setSearch] = useState('')
+  const [selected, setSelected] = useState('')
   const { data, at, error, refresh, clear } = useRelay()
   useEffect(() => {
     void refresh()
@@ -51,157 +31,254 @@ export function TransportPage() {
   }, [refresh, clear])
   useVisibleInterval(() => void refresh(), 5000, true)
   const term = search.trim().toLowerCase()
-  const rows = (data?.routes ?? []).filter(
-    (r) =>
-      (!mode || mode === r.mode) &&
-      [
-        r.peer_id,
-        r.device_id,
-        r.via,
-        text.states[r.mode.toUpperCase()],
-        r.lan ? '局域网' : r.global ? '全局发现' : '授权目录',
-      ].some((name) => name?.toLowerCase().includes(term)),
-  )
+  const names = new Map(snapshot.nodes.map(({ id, name }) => [id, name]))
+  const label = (id: string) => names.get(id) ?? (id === data?.peer_id ? '管理端' : id)
+  const allRoutes = data?.routes ?? []
+  const rows = allRoutes
+    .filter(
+      (route) =>
+        (!mode || mode === route.mode) &&
+        [
+          route.peer_id,
+          label(route.peer_id),
+          route.device_id,
+          route.via && label(route.via),
+          discoveryLabel(route),
+        ].some((value) => value?.toLowerCase().includes(term)),
+    )
+    .toSorted((left, right) => Number(right.mode === 'offline') - Number(left.mode === 'offline'))
+  const detail = allRoutes.find((route) => route.peer_id === selected)
+  const columns: TableColumn<Route>[] = [
+    {
+      title: '对端节点',
+      render: (route) => (
+        <button className="text-link" title={route.peer_id} onClick={() => setSelected(route.peer_id)}>
+          <span className="diagnostic-peer-name">{label(route.peer_id)}</span>
+        </button>
+      ),
+    },
+    { title: '连接方式', render: (route) => <Badge value={route.mode} /> },
+    {
+      title: 'Device ID',
+      render: (route) =>
+        route.device_id ? (
+          <TableValue
+            title="Device ID"
+            description={label(route.peer_id)}
+            value={route.device_id}
+            preview={route.device_id.length > 10 ? `${route.device_id.slice(0, 10)}…` : route.device_id}
+          />
+        ) : (
+          '—'
+        ),
+    },
+    {
+      title: '中继节点',
+      render: (route) =>
+        route.via ? (
+          <span className="diagnostic-peer-name" title={route.via}>
+            {label(route.via)}
+          </span>
+        ) : (
+          '—'
+        ),
+    },
+    { title: '活跃数据流', render: (route) => formatNumber(route.streams) },
+    {
+      title: text.details,
+      render: (route) => (
+        <button className="text-link small" onClick={() => setSelected(route.peer_id)}>
+          连接详情
+        </button>
+      ),
+    },
+  ]
   return (
     <>
       {error && (
-        <div className="notification notification-error" role="alert">
-          <span>{error}</span>
-          <button className="text-link small" onClick={() => void refresh()}>
+        <section className="panel diagnostic-transport-error">
+          <p role="alert">{data ? '连接状态更新失败，当前显示上次读取的数据。' : '暂时无法读取连接状态。'}</p>
+          <p className="subtle wrap">{error}</p>
+          <button className="button secondary small" onClick={() => void refresh()}>
             {text.retry}
           </button>
-        </div>
+        </section>
       )}
-      {data ? (
-        <>
-          <div className="peer-guide">
-            <p>
-              <strong>直连优先</strong> 两端无法直连时，节点自动选择可用的单跳中继。
-            </p>
-            <button className="text-link" onClick={() => setHelp(true)}>
-              如何使用中继
-            </button>
+      <div className="peer-guide">
+        <p>业务节点会优先直连，无法直连时自动选择中继。</p>
+        <button className="text-link" onClick={() => setHelp(true)}>
+          如何使用中继
+        </button>
+      </div>
+      <PageTabs
+        standalone
+        page="transport"
+        label="网络视图"
+        value={routes ? 'manager' : 'links'}
+        tabs={[
+          ['links', '节点间连接'],
+          ['manager', '管理端连接'],
+        ]}
+      >
+        {data ? (
+          routes ? (
+            <>
+              <section className="panel transport-routes diagnostic-routes">
+                <div className="panel-heading">
+                  <h2>管理端看到的对端</h2>
+                  <time dateTime={at} className="muted text-xs">
+                    {text.updated} {formatDate(at)}
+                  </time>
+                </div>
+                <div className="table-toolbar">
+                  <SearchField
+                    label="搜索设备"
+                    placeholder="搜索节点名称、Device ID 或中继"
+                    value={search}
+                    onChange={setSearch}
+                  />
+                  <FilterSelect
+                    label="连接方式"
+                    value={mode}
+                    onChange={setMode}
+                    options={['direct', 'relay', 'offline'].map((value) => ({
+                      value,
+                      label: text.states[value.toUpperCase()]!,
+                    }))}
+                  />
+                  <ResetFilters
+                    active={!!(search || mode)}
+                    onReset={() => {
+                      setSearch('')
+                      setMode('')
+                    }}
+                  />
+                </div>
+                <PagedTable
+                  columns={columns}
+                  rows={rows}
+                  resetKey={JSON.stringify([mode, search])}
+                  rowKey={(route) => route.peer_id}
+                  emptyMessage={allRoutes.length ? '没有匹配的对端' : '管理端尚未发现对端'}
+                  emptyDescription={
+                    allRoutes.length ? '更改搜索条件或连接方式。' : '节点注册并连接到管理端后会出现在这里。'
+                  }
+                />
+              </section>
+              <details className="panel diagnostic-fold">
+                <summary>管理端诊断</summary>
+                <div className="transport-header">
+                  <p>
+                    <span className="mono wrap">{data.peer_id}</span> · Device ID{' '}
+                    <span className="mono wrap">{data.device_id}</span>
+                  </p>
+                </div>
+                <dl className="transport-counters">
+                  <div>
+                    <dt>中继会话 / 容量</dt>
+                    <dd>
+                      {data.relay.active} / {data.relay.capacity}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>节点目录</dt>
+                    <dd>{data.directory_ready ? `版本 ${data.directory_version}` : '尚未就绪'}</dd>
+                  </div>
+                  <div>
+                    <dt>连接失败次数</dt>
+                    <dd>{formatNumber(data.failures)}</dd>
+                  </div>
+                  <div>
+                    <dt>直连成功</dt>
+                    <dd>{formatNumber(data.direct_dials)}</dd>
+                  </div>
+                  <div>
+                    <dt>中继成功</dt>
+                    <dd>{formatNumber(data.relay_dials)}</dd>
+                  </div>
+                  <div>
+                    <dt>常驻设备</dt>
+                    <dd>{formatNumber(data.relay.permanent)}</dd>
+                  </div>
+                  <div>
+                    <dt>拒绝 / 未找到</dt>
+                    <dd>
+                      {data.relay.refused} / {data.relay.missing}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>转发数据流</dt>
+                    <dd>{formatNumber(data.relayed_streams)}</dd>
+                  </div>
+                  <div>
+                    <dt>转发字节</dt>
+                    <dd>{formatNumber(data.relay.bytes)}</dd>
+                  </div>
+                </dl>
+              </details>
+            </>
+          ) : (
+            <NodeLinks reports={error ? [] : (data.node_reports ?? [])} manager={data.peer_id} />
+          )
+        ) : (
+          !error && (
+            <section className="panel">
+              <p className="initial-loading" role="status">
+                {text.connecting}
+              </p>
+            </section>
+          )
+        )}
+      </PageTabs>
+      {detail && (
+        <Modal title="连接详情" description={label(detail.peer_id)} onClose={() => setSelected('')}>
+          <div className="dialog-body">
+            <dl className="entity-details">
+              <div>
+                <dt>对端标识</dt>
+                <dd className="mono">{detail.peer_id}</dd>
+              </div>
+              <div>
+                <dt>Device ID</dt>
+                <dd className="mono">{detail.device_id || '—'}</dd>
+              </div>
+              <div>
+                <dt>连接方式</dt>
+                <dd>
+                  <Badge value={detail.mode} />
+                </dd>
+              </div>
+              <div>
+                <dt>发现来源</dt>
+                <dd>{discoveryLabel(detail)}</dd>
+              </div>
+              <div>
+                <dt>中继节点</dt>
+                <dd>{detail.via ? label(detail.via) : '—'}</dd>
+              </div>
+              <div>
+                <dt>中继会话 / 容量</dt>
+                <dd>
+                  {detail.capacity
+                    ? (detail.relay_only ? '专用中继 · ' : '') + detail.active + ' / ' + detail.capacity
+                    : '—'}
+                </dd>
+              </div>
+              <div>
+                <dt>活跃数据流</dt>
+                <dd>{formatNumber(detail.streams)}</dd>
+              </div>
+              <div>
+                <dt>网络往返延迟</dt>
+                <dd>{detail.mode === 'offline' ? '—' : `${formatNumber(detail.rtt_ms)} ms`}</dd>
+              </div>
+              <div>
+                <dt>重试次数</dt>
+                <dd>{formatNumber(detail.retries)}</dd>
+              </div>
+            </dl>
           </div>
-          <PageTabs
-            standalone
-            page="transport"
-            label="网络视图"
-            value={routes ? 'manager' : 'links'}
-            tabs={[
-              ['links', '节点间连接'],
-              ['manager', '管理端连接'],
-            ]}
-          >
-            {!routes ? (
-              <NodeLinks reports={error ? [] : (data.node_reports ?? [])} manager={data.peer_id} />
-            ) : (
-              <>
-                <section className="panel">
-                  <div className="transport-header">
-                    <div>
-                      <strong>管理端</strong>
-                      <span className="transport-id mono">{data.peer_id}</span>
-                      <time>
-                        {text.updated} {formatDate(at)}
-                      </time>
-                    </div>
-                    <p className="mono">Device ID · {data.device_id}</p>
-                  </div>
-                  <dl className="transport-counters">
-                    <div>
-                      <dt>常驻设备</dt>
-                      <dd>{formatNumber(data.relay.permanent)}</dd>
-                    </div>
-                    <div>
-                      <dt>活跃桥接 / 容量</dt>
-                      <dd>
-                        {data.relay.active} / {data.relay.capacity}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt>拒绝 / 未找到</dt>
-                      <dd>
-                        {data.relay.refused} / {data.relay.missing}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt>转发字节</dt>
-                      <dd>{formatNumber(data.relay.bytes)}</dd>
-                    </div>
-                    <div>
-                      <dt>节点目录</dt>
-                      <dd>{data.directory_ready ? `版本 ${data.directory_version}` : '尚未就绪'}</dd>
-                    </div>
-                    <div>
-                      <dt>直连成功</dt>
-                      <dd>{formatNumber(data.direct_dials)}</dd>
-                    </div>
-                    <div>
-                      <dt>中继成功</dt>
-                      <dd>{formatNumber(data.relay_dials)}</dd>
-                    </div>
-                    <div>
-                      <dt>转发数据流</dt>
-                      <dd>{formatNumber(data.relayed_streams)}</dd>
-                    </div>
-                    <div>
-                      <dt>失败次数</dt>
-                      <dd>{formatNumber(data.failures)}</dd>
-                    </div>
-                  </dl>
-                </section>
-                <section className="panel transport-routes">
-                  <div className="panel-heading">
-                    <h2>对端路由</h2>
-                    <span className="muted">仅显示当前管理端观测到的连接</span>
-                  </div>
-                  <div className="table-toolbar">
-                    <SearchField
-                      label="搜索设备"
-                      placeholder="搜索对端、Device ID 或中继"
-                      value={search}
-                      onChange={setSearch}
-                    />
-                    <FilterSelect
-                      label="连接方式"
-                      value={mode}
-                      onChange={setMode}
-                      options={['direct', 'relay', 'offline'].map((value) => ({
-                        value,
-                        label: text.states[value.toUpperCase()]!,
-                      }))}
-                    />
-                    <ResetFilters
-                      active={!!(search || mode)}
-                      onReset={() => {
-                        setSearch('')
-                        setMode('')
-                      }}
-                    />
-                  </div>
-                  {data.routes?.length ? (
-                    <PagedTable
-                      columns={columns}
-                      rows={rows}
-                      resetKey={JSON.stringify([mode, search])}
-                      rowKey={(route) => route.peer_id}
-                    />
-                  ) : (
-                    <Empty message="暂无对端路由" description="节点连接到当前管理端后，路由信息将在这里显示。" />
-                  )}
-                </section>
-              </>
-            )}
-          </PageTabs>
-        </>
-      ) : (
-        !error && (
-          <section className="panel">
-            <p className="initial-loading" role="status">
-              {text.connecting}
-            </p>
-          </section>
-        )
+        </Modal>
       )}
       {help && (
         <Modal
@@ -234,7 +311,7 @@ export function TransportPage() {
             <button type="button" className="button secondary" onClick={() => setHelp(false)}>
               知道了
             </button>
-            <button type="button" className="button primary" onClick={() => useConsole.getState().navigate('nodes')}>
+            <button type="button" className="button primary" onClick={() => navigate('nodes')}>
               前往节点管理
             </button>
           </div>

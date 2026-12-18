@@ -1,19 +1,19 @@
 import { useMemo, useState } from 'react'
-import { useConsole } from '../store'
+import { formatHash, useConsole } from '../store'
 import { accessible } from '../navigation'
-import { Link } from 'react-router-dom'
 import { ArrowRight, Database, Repeat2 } from 'lucide-react'
-import { BarChart, Bar, XAxis, YAxis, Tooltip } from 'recharts'
 import type { Pipeline, Snapshot } from '../model'
 import { analyzeTopology } from '../topology'
 import { useTopology } from '../stores/topologyStore'
 import { FlowPath, FlowToggle } from './FlowPath'
 import { SearchField, ResetFilters } from './Filters'
-import { pipelineViews } from '../operations'
+import { needsAttention, pipelineViews } from '../operations'
 import { text } from '../i18n'
-import { Empty } from './UI'
+import { Badge, Empty } from './UI'
+import { PageTabs } from './PageTabs'
+import { DiagnosticContext } from './DiagnosticContext'
 
-const pathTo = (pipeline: Pipeline) => '/pipelines?filter=' + encodeURIComponent(pipeline.id)
+const pathTo = (pipeline: Pipeline) => formatHash('pipelines', pipeline.id)
 
 // 从各根节点按广度分层。纯环从首个源节点开始，回边沿列间空隙绘制。
 function layout(pipelines: Pipeline[]) {
@@ -116,7 +116,7 @@ function Graph({
             d = `M${x1} ${y1} h${sign * 36} V${via} H${x2 - sign * 36} V${y2} H${x2}`
           }
           return (
-            <Link key={p.id} to={pathTo(p)} aria-label={'查看管道 ' + p.name}>
+            <a key={p.id} href={pathTo(p)} aria-label={'查看管道 ' + p.name}>
               <title>
                 {p.name} · {text.states[state ?? 'WAITING']} · {p.parameters.sync_ddl ? 'DML + DDL' : 'DML'}
               </title>
@@ -138,7 +138,7 @@ function Graph({
                   end={[endX, y2]}
                 />
               )}
-            </Link>
+            </a>
           )
         })}
         {[...nodes].map(([id, { x, y }]) => {
@@ -154,9 +154,9 @@ function Graph({
             </>
           )
           return canReadSources ? (
-            <Link key={id} to={'/sources?filter=' + encodeURIComponent(id)} aria-label={'数据源 ' + name}>
+            <a key={id} href={formatHash('sources', id)} aria-label={'数据源 ' + name}>
               {card}
-            </Link>
+            </a>
           ) : (
             <g key={id}>{card}</g>
           )
@@ -168,16 +168,30 @@ function Graph({
 
 export function TopologyPage({ snapshot }: { snapshot: Snapshot }) {
   const { pipelines, sources } = snapshot
+  const { filter: pipeline, view, user, navigate } = useConsole()
   const [paused, setPaused] = useState(false)
-  const states = new Map([...pipelineViews(snapshot)].map(([id, row]) => [id, row.state]))
+  const views = useMemo(() => pipelineViews(snapshot), [snapshot])
+  const states = new Map([...views].map(([id, row]) => [id, row.state]))
   const { filter, select } = useTopology()
   const [search, setSearch] = useState('')
   const { loops, error } = useMemo(() => analyzeTopology(pipelines), [pipelines])
   const names = new Map(sources.map((s) => [s.id, s.name]))
+  const channels = new Map(snapshot.channels.map((c) => [c.id, c.name]))
+  const canReadLogs = user && accessible('logs', user.role, snapshot.roles)
+  const graph = view === 'graph'
   const term = search.toLowerCase().trim()
-  const visible = pipelines.filter(
+  const scoped = pipeline ? pipelines.filter(({ id }) => id === pipeline) : pipelines
+  const attention = new Set([...views.values()].filter(needsAttention).map((row) => row.pipeline.id))
+  const filters = [
+    { key: 'all', label: '全部路径', test: () => true },
+    { key: 'attention', label: '需要处理', test: (p: Pipeline) => attention.has(p.id) },
+    { key: 'loop', label: '同步环路', test: (p: Pipeline) => loops.has(p.id) },
+    { key: 'ddl', label: '同步表结构', test: (p: Pipeline) => p.parameters.sync_ddl },
+  ] as const
+  const selected = filters.find((option) => option.key === filter) ?? filters[0]
+  const visible = scoped.filter(
     (p) =>
-      (filter === 'all' || (filter === 'loop' ? loops.has(p.id) : p.parameters.sync_ddl)) &&
+      selected.test(p) &&
       [
         p.name,
         p.id,
@@ -185,102 +199,118 @@ export function TopologyPage({ snapshot }: { snapshot: Snapshot }) {
         p.target_id,
         names.get(p.source_id!),
         names.get(p.target_id!),
-        snapshot.channels.find((c) => c.id === p.channel_id)?.name,
+        channels.get(p.channel_id),
       ].some((name) => name?.toLowerCase().includes(term)),
   )
-  const counts = [
-    { name: '全部', value: pipelines.length },
-    { name: '环内', value: loops.size },
-    { name: '传递 DDL', value: pipelines.filter((p) => p.parameters.sync_ddl).length },
-  ]
+  const visibleByAttention = visible.toSorted(
+    (left, right) => Number(attention.has(right.id)) - Number(attention.has(left.id)),
+  )
   return (
-    <section className={paused ? 'panel flow-paused' : 'panel'}>
-      <div className="table-toolbar">
-        <div className="segments">
-          {(['all', 'loop', 'ddl'] as const).map((key, index) => (
-            <button aria-pressed={filter === key} key={key} onClick={() => select(key)}>
-              {counts[index]!.name} · {counts[index]!.value}
-            </button>
-          ))}
-        </div>
-        <SearchField label="搜索拓扑" placeholder="搜索管道、通道或数据源" value={search} onChange={setSearch} />
-        <ResetFilters
-          active={!!search || filter !== 'all'}
-          onReset={() => {
-            setSearch('')
-            select('all')
-          }}
-        />
-        <span className="toolbar-space" />
-        <Link className="text-link" to="/pipelines">
-          管理管道
-          <ArrowRight size={15} />
-        </Link>
-      </div>
-      {error && (
-        <p role="alert" className="form-error">
-          {error}
-        </p>
-      )}
-      {visible.length ? (
-        <>
-          <div className="graph-stage">
-            <Graph pipelines={visible} names={names} loops={loops} states={states} />
-            {visible.some((p) => ['RUNNING', 'FULL_SYNC'].includes(states.get(p.id) ?? '')) && (
-              <FlowToggle paused={paused} onChange={setPaused} />
+    <>
+      <DiagnosticContext pipeline={pipeline} page="topology" />
+      <section className={paused ? 'panel flow-paused' : 'panel'}>
+        <PageTabs
+          page="topology"
+          label="拓扑视图"
+          value={graph ? 'graph' : 'list'}
+          tabs={[
+            ['list', '同步路径'],
+            ['graph', '连接图'],
+          ]}
+        >
+          <div className="table-toolbar">
+            <div className="segments diagnostic-topology-filters">
+              {filters.map(({ key, label, test }) => (
+                <button aria-pressed={filter === key} key={key} onClick={() => select(key)}>
+                  {label} · {scoped.filter(test).length}
+                </button>
+              ))}
+            </div>
+            <SearchField label="搜索拓扑" placeholder="搜索管道、通道或数据源" value={search} onChange={setSearch} />
+            <ResetFilters
+              active={!!(search || pipeline) || filter !== 'all'}
+              onReset={() => {
+                setSearch('')
+                select('all')
+                if (pipeline) navigate('topology', '', view)
+              }}
+            />
+            <span className="toolbar-space" />
+            {user && accessible('pipelines', user.role, snapshot.roles) && (
+              <a className="text-link" href={formatHash('pipelines', '')}>
+                管理管道
+                <ArrowRight size={15} />
+              </a>
             )}
           </div>
-          <div className="panel-heading">
-            <h2>管道路径</h2>
-            <span className="muted">
-              流动表示管道运行中或全量同步中。实线包含 DDL，虚线仅传递 DML，橙色表示环内管道。
-            </span>
-          </div>
-          <ul className="topology-list">
-            {visible.map((p) => (
-              <li key={p.id}>
-                <span>
-                  <Database size={16} />
-                  {names.get(p.source_id!) ?? p.source_id}
-                </span>
-                <div>
-                  <Link className="text-link" to={pathTo(p)}>
-                    {p.name}
-                  </Link>
-                  <small>
-                    {loops.has(p.id) && <Repeat2 size={14} aria-label="环内" />}
-                    {text.states[states.get(p.id) ?? 'WAITING']} · {p.parameters.sync_ddl ? 'DML + DDL' : 'DML'}{' '}
-                    <ArrowRight size={16} />
-                  </small>
-                </div>
-                <span>
-                  {names.get(p.target_id!) ?? p.target_id}
-                  <Database size={16} />
-                </span>
-              </li>
-            ))}
-          </ul>
-          <div className="panel-heading">
-            <div>
-              <strong>拓扑统计</strong>
-              <p className="muted text-xs mt-2">环内依赖事务级回环过滤，DDL 路径不能成环。</p>
-            </div>
-            <BarChart width={238} height={92} data={counts} layout="vertical">
-              <XAxis type="number" hide allowDecimals={false} />
-              <YAxis type="category" dataKey="name" width={66} axisLine={false} tickLine={false} fontSize={12} />
-              <Tooltip />
-              <Bar dataKey="value" name="管道数" fill="#087866" radius={3} isAnimationActive={false} />
-            </BarChart>
-          </div>
-        </>
-      ) : (
-        <Empty
-          message={pipelines.length ? '没有匹配的管道' : '尚未配置同步管道'}
-          description={
-            pipelines.length ? '尝试切换到全部或清除搜索关键词。' : '创建管道后，在此查看源库、目标库与同步方向。'
-          }
-        />
-      )}
-    </section>
+          {error && (
+            <p role="alert" className="form-error">
+              {error}
+            </p>
+          )}
+          {visible.length && graph ? (
+            <>
+              <div className="graph-stage">
+                <Graph pipelines={visible} names={names} loops={loops} states={states} />
+                {visible.some((p) => ['RUNNING', 'FULL_SYNC'].includes(states.get(p.id) ?? '')) && (
+                  <FlowToggle paused={paused} onChange={setPaused} />
+                )}
+              </div>
+              <p className="peer-note">点击连线可查看管道。动画表示同步中，实线同步表结构，橙色表示环路。</p>
+            </>
+          ) : visible.length ? (
+            <ul className="diagnostic-topology-list">
+              {visibleByAttention.map((p) => (
+                <li key={p.id}>
+                  <div>
+                    <div className="diagnostic-actions">
+                      <a className="text-link" href={pathTo(p)}>
+                        {p.name}
+                      </a>
+                      <Badge value={states.get(p.id) ?? 'WAITING'} />
+                      {attention.has(p.id) && <small className="diagnostic-error">需要处理</small>}
+                    </div>
+                    <div className="diagnostic-route">
+                      <Database size={15} aria-hidden="true" />
+                      <strong>{names.get(p.source_id!) ?? p.source_id ?? '源库待配置'}</strong>
+                      <ArrowRight size={14} aria-label="同步至" />
+                      <strong>{names.get(p.target_id!) ?? p.target_id ?? '目标库待配置'}</strong>
+                    </div>
+                    {attention.has(p.id) && views.get(p.id)?.message && (
+                      <p className="diagnostic-excerpt diagnostic-error">{views.get(p.id)?.message}</p>
+                    )}
+                  </div>
+                  <span className="diagnostic-route">
+                    {loops.has(p.id) && (
+                      <>
+                        <Repeat2 size={15} aria-hidden="true" />
+                          <span>同步环路</span>
+                      </>
+                    )}
+                      <span>{p.parameters.sync_ddl ? '同步数据和表结构' : '仅同步数据'}</span>
+                  </span>
+                  {canReadLogs && (
+                    <button
+                      type="button"
+                      className="text-link small"
+                      onClick={() => navigate('logs', p.id, attention.has(p.id) ? 'errors' : 'history')}
+                    >
+                      {attention.has(p.id) ? '查看错误日志' : '查看日志'} <ArrowRight size={14} aria-hidden="true" />
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <Empty
+              message={pipelines.length ? '没有匹配的管道' : '尚未配置同步管道'}
+              description={
+                pipelines.length ? '尝试切换到全部或清除搜索关键词。' : '创建管道后，在此查看源库、目标库与同步方向。'
+              }
+            />
+          )}
+        </PageTabs>
+      </section>
+    </>
   )
 }

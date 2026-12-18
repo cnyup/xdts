@@ -52,6 +52,7 @@ type Callbacks struct {
 	ReadJournal       func(context.Context, string, *datav1alpha1.DataBatch) (journal.Record, error)
 	CommitJournal     func(context.Context, string, journal.Record, worker.Telemetry, *datav1alpha1.DataBatch) (journal.Record, error)
 	ValidateLoad      func(context.Context, *datav1alpha1.DataBatch) (bool, error)
+	BeforeLoad        func(context.Context, *runtimev1alpha1.PipelineConfig) error
 	ReportFailure     func(context.Context, string, string, error, worker.Failure)
 }
 

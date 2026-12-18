@@ -92,7 +92,7 @@ function ExamplePanel({
 
 export function LuaScriptHelp({ editor = false, onUse }: { editor?: boolean; onUse?: (example: Example) => void }) {
   const [open, setOpen] = useState(!editor)
-  const [section, setSection] = useState(editor ? 0 : -1)
+  const [section, setSection] = useState(-1)
   const [index, setIndex] = useState(0)
   const [search, setSearch] = useState('')
   const id = useId()

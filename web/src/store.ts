@@ -39,9 +39,9 @@ interface ConsoleState extends ConsoleRoute {
   receive: (patch: Partial<Snapshot>, initial: boolean) => void
   user: User | null; ready: boolean; snapshot: Snapshot; loading: boolean; busy: boolean; notice: string; error: string; updatedAt: string; refreshVersion: number
   initialise: () => Promise<void>; login: (username: string, password: string) => Promise<void>; logout: () => Promise<void>; refresh: (explicit?: boolean, queue?: boolean) => Promise<void>
-  navigate: (page: Page, filter?: string, view?: string) => void; route: (location: ConsoleRoute) => void; dismiss: () => void; notify: (notice: string) => void; mutate: (resource: Resource, entity: Entity, creating: boolean, revision: Revision) => Promise<boolean>
+  navigate: (page: Page, filter?: string, view?: string, replace?: boolean) => void; route: (location: ConsoleRoute) => void; dismiss: () => void; notify: (notice: string) => void; mutate: (resource: Resource, entity: Entity, creating: boolean, revision: Revision) => Promise<Entity | undefined>
   remove: (resource: Resource, id: string) => Promise<boolean>; forceRemoveNode: (id: string) => Promise<boolean>; channelState: (id: string, status: ChannelState) => Promise<boolean>
-  command: (nodeID: string, body: CommandInput) => Promise<string | undefined>
+  command: (nodeID: string, body: CommandInput, inlineResult?: boolean) => Promise<string | undefined>
   saveRole: (role: AccessRole, revision: Revision, remove?: boolean) => Promise<boolean>
   runCheck: (id: string) => Promise<boolean>
   repairCheck: (id: string, tables: string[], deleteExtra: boolean) => Promise<boolean>
@@ -90,7 +90,7 @@ export const useConsole = create<ConsoleState>((set, get) => {
     try {
       const result = await operation(signal)
       if (signal.aborted) return
-      set({ notice })
+      if (notice) set({ notice })
       if (refresh) await get().refresh(false, true)
       if (!signal.aborted) return result
     } catch (error) { failure(signal, error) }
@@ -169,9 +169,14 @@ export const useConsole = create<ConsoleState>((set, get) => {
         }
       }
     },
-    navigate(page, filter = '', view = '') {
+    navigate(page, filter = '', view = '', replace = false) {
       const hash = formatHash(page, filter, view)
-      try { if (window.location.hash !== hash) window.history.pushState(null, '', hash) } catch { /* 历史不可用时仅更新内存路由 */ }
+      try {
+        if (window.location.hash !== hash) {
+          if (replace) window.history.replaceState(null, '', hash)
+          else window.history.pushState(null, '', hash)
+        }
+      } catch { /* 历史不可用时仅更新内存路由 */ }
       set({ page, filter, view })
     },
     route: location => set(location), dismiss: () => set({ notice: '', error: '' }), notify: notice => set({ notice, error: '' }),
@@ -179,9 +184,11 @@ export const useConsole = create<ConsoleState>((set, get) => {
       if (resource === 'pipelines') {
         const edges = get().snapshot.pipelines.filter(p => creating || p.id !== entity.id)
         const { error } = analyzeTopology([...edges, entity as Pipeline])
-        if (error) { set({ error, notice: '' }); return false }
+        if (error) { set({ error, notice: '' }); return undefined }
       }
-      return write(`/${resourcePath(resource)}${creating ? '' : `/${encodeURIComponent(entity.id)}`}`, creating ? 'POST' : 'PUT', entity, creating && resource === 'nodes' ? text.nodeCreated : text.successSaved, creating ? undefined : revision)
+      const path = `/${resourcePath(resource)}${creating ? '' : `/${encodeURIComponent(entity.id)}`}`
+      return perform(signal => request<Entity>(path, creating ? 'POST' : 'PUT', entity, { signal, revision: !creating || resource === 'pipelines' ? revision : undefined }),
+        creating && resource === 'nodes' ? text.nodeCreated : text.successSaved)
     },
     saveRole(role, revision, remove = false) {
       const path = role.id ? '/roles/' + encodeURIComponent(role.id) : '/roles'
@@ -197,11 +204,11 @@ export const useConsole = create<ConsoleState>((set, get) => {
     // 重置凭据由服务端删除该节点的证书记录与注册令牌，节点立刻不能再通过认证；要让它重新上线，须重新生成部署包并重新部署。
     resetNodeCredentials: id => write(`/nodes/${encodeURIComponent(id)}/reset-credentials`, 'POST', undefined, text.nodeCredentialsReset),
     channelState(id, status) { return write(`/channels/${encodeURIComponent(id)}/state`, 'POST', { status }, text.successState) },
-    command: (nodeID, body) => perform(async signal => {
+    command: (nodeID, body, inlineResult = false) => perform(async signal => {
       const command = await request<Command>(`/nodes/${encodeURIComponent(nodeID)}/commands`, 'POST', body, { signal, revision:get().snapshot.revision })
       if (!command?.id) throw new ApiError(200, text.invalidResponse)
       return command.id
-    }, text.successCommand),
+    }, inlineResult ? '' : text.successCommand),
     runCheck: id => write(`/consistency-checks/${encodeURIComponent(id)}/run`, 'POST', {}, text.checkStarted),
     repairCheck: (id, tables, deleteExtra) => tables.length
       ? write(`/consistency-checks/${encodeURIComponent(id)}/repair`, 'POST', { tables, delete_extra: deleteExtra }, text.repairStarted)

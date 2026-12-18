@@ -2,11 +2,12 @@ import { accessible } from '../navigation'
 import { ArrowRight, Database } from 'lucide-react'
 import { useConsole } from '../store'
 import { formatDate } from '../format'
-import { activeCommand, latencyLabels, sampleText } from '../operations'
+import { activeCommand, latencyLabels, pipelineNextAction, sampleText } from '../operations'
 import type { Dimension, PipelineView } from '../operations'
+import type { Page } from '../model'
 import { Badge } from './UI'
 import { referenceLabel } from '../schema'
-import { FullSyncProgress } from './FullSyncProgress'
+import { FullSyncSummary } from './FullSyncProgress'
 
 export function Direction({ row }: { row: PipelineView }) {
   const { snapshot, navigate, user } = useConsole()
@@ -16,13 +17,13 @@ export function Direction({ row }: { row: PipelineView }) {
       <button
         className="endpoint"
         title={referenceLabel(snapshot, 'sources', source.id)}
-        onClick={() => navigate('sources', source.id)}
+        onClick={() => navigate('sources', source.id, 'details')}
       >
         <Database size={14} />
         <span>{source.name}</span>
       </button>
     ) : (
-      <span className="muted">{id || '待配置'}</span>
+      <span className="muted" title={id}>{source?.name ?? (id ? '数据源不可见' : '待配置')}</span>
     )
   }
   return (
@@ -55,25 +56,41 @@ export function Delay({ row, dimension }: { row: PipelineView; dimension: Dimens
 export function PipelineInspector({ row }: { row: PipelineView }) {
   const { user, snapshot, navigate } = useConsole()
   const id = row.pipeline.id
+  const readable = (page: Page) => !!user && accessible(page, user.role, snapshot.roles)
+  const next = pipelineNextAction(row, snapshot, readable) ?? (readable('metrics')
+    ? { page: 'metrics' as const, label: '查看同步指标', filter: id, view: '' }
+    : undefined)
+  const diagnosticPages = [
+    ['logs', '节点日志'],
+    ['positions', '同步位点'],
+    ['commands', '命令记录'],
+    ['metrics', '同步指标'],
+    ['consistency_checks', '一致性检查'],
+    ['fullsync', '全量进度'],
+  ] as const
+  const diagnostics = diagnosticPages.filter(([page]) => readable(page) && page !== next?.page)
   return (
     <div className="inspection">
       <div className="flex flex-wrap gap-3 items-center">
         <Direction row={row} />
         <PipelineState row={row} />
       </div>
-      <div className="readings">
-        {(Object.keys(latencyLabels) as Dimension[]).map((dimension) => (
-          <div key={dimension}>
-            <small>{latencyLabels[dimension]}</small>
-            <Delay row={row} dimension={dimension} />
-          </div>
-        ))}
+      <div className="inspection-next">
+        <div className="inspection-delay">
+          <small>写入延迟</small>
+          <Delay row={row} dimension="apply" />
+        </div>
+        {next && (
+          <button className="button secondary small" onClick={() => navigate(next.page, next.filter, next.view)}>
+            {next.label}<ArrowRight size={14} aria-hidden="true" />
+          </button>
+        )}
       </div>
-      {row.message && <p className="form-error">{row.message}</p>}
-      {row.sync && activeCommand(row.sync) && <FullSyncProgress command={row.sync} />}
+      {row.message && <p className="form-error wrap">{row.message}</p>}
+      {row.sync && activeCommand(row.sync) && <FullSyncSummary command={row.sync} />}
       {row.configuration.length > 0 && (
-        <section className="pipeline-configuration" aria-label="节点配置进度">
-          <strong>节点配置进度</strong>
+        <details className="pipeline-configuration">
+          <summary>节点配置进度</summary>
           <ul>
             {row.configuration.map((status) => (
               <li key={status.node_id}>
@@ -85,24 +102,27 @@ export function PipelineInspector({ row }: { row: PipelineView }) {
               </li>
             ))}
           </ul>
-        </section>
+        </details>
       )}
-      <div className="inspection-links">
-        {(['metrics', 'logs', 'positions', 'commands', 'consistency_checks', 'fullsync'] as const).map(
-          (page, i) =>
-            user &&
-            accessible(page, user.role, snapshot.roles) && (
-              <button key={page} className="text-link" onClick={() => navigate(page, id)}>
-                {['指标', '日志', '位点', '命令', '一致性检查', '全量进度'][i]}
-              </button>
-            ),
-        )}
-        {user && accessible('logs', user.role, snapshot.roles) && (
-          <button className="text-link" onClick={() => navigate('logs', id, 'etl')}>
-            ETL 追踪
-          </button>
-        )}
-      </div>
+      <details className="pipeline-configuration">
+        <summary>排查与检查工具</summary>
+        <div className="readings">
+          {(['gap', 'queue'] as const).map((dimension) => (
+            <div key={dimension}>
+              <small>{latencyLabels[dimension]}</small>
+              <Delay row={row} dimension={dimension} />
+            </div>
+          ))}
+        </div>
+        <div className="inspection-links">
+          {diagnostics.map(([page, label]) => (
+            <button key={page} className="text-link" onClick={() => navigate(page, id)}>{label}</button>
+          ))}
+          {readable('logs') && (
+            <button className="text-link" onClick={() => navigate('logs', id, 'etl')}>追踪同步批次</button>
+          )}
+        </div>
+      </details>
     </div>
   )
 }

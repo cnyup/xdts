@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { FilterSelect, ResetFilters, SearchField } from './Filters'
 import { useVisibleInterval } from '../useVisibleInterval'
 import { text } from '../i18n'
@@ -13,6 +14,10 @@ import type { HistoryResult } from '../history'
 import { useTimeRange } from '../timeRange'
 import type { ResolvedTimeRange, TimeRangeControl } from '../timeRange'
 import { TimeRangeFields } from './TimeRangeFields'
+import { DiagnosticContext } from './DiagnosticContext'
+import { syncStageName, traceStages } from '../diagnostics'
+import { latencyLabels, pipelineViews, sampleText } from '../operations'
+import type { Dimension } from '../operations'
 
 // 未指定时间范围（概览页）时，图表固定显示最近 30 分钟。
 const overviewWindow = 30 * 60_000
@@ -271,6 +276,9 @@ export function ObservationToolbar({
   codes,
   stage,
   onStage,
+  status,
+  onStatus,
+  children,
 }: {
   snapshot: Snapshot
   node?: string
@@ -287,6 +295,9 @@ export function ObservationToolbar({
   onStage?: (value: string) => void
   codes?: string[]
   onCode?: (value: string) => void
+  status?: string
+  onStatus?: (value: string) => void
+  children?: ReactNode
 }) {
   return (
     <div className="table-toolbar">
@@ -319,23 +330,20 @@ export function ObservationToolbar({
           label={text.level}
           value={level ?? ''}
           onChange={onLevel}
-          options={['DEBUG', 'INFO', 'WARN', 'ERROR'].map((value) => ({ value, label: value }))}
+          options={[
+            { value: 'ERROR', label: '错误' },
+            { value: 'WARN', label: '警告' },
+            { value: 'INFO', label: '信息' },
+            { value: 'DEBUG', label: '调试' },
+          ]}
         />
       )}
       {onStage && (
         <FilterSelect
-          label="ETL 阶段"
+          label={text.stage}
           value={stage ?? ''}
           onChange={onStage}
-          options={[
-            { value: 'extract', label: '采集与过滤' },
-            { value: 'dispatch', label: '投递入队' },
-            { value: 'transform', label: '目标转换' },
-            { value: 'load', label: '目标写入' },
-            { value: 'checkpoint', label: '位点保存' },
-            { value: 'transform_journal', label: '转换记录' },
-            { value: 'load_journal', label: '写入记录' },
-          ]}
+          options={traceStages}
         />
       )}
       {onCode && (
@@ -346,8 +354,16 @@ export function ObservationToolbar({
           options={(codes ?? []).map((value) => ({ value, label: value }))}
         />
       )}
+      {onStatus && (
+        <FilterSelect
+          label={text.status}
+          value={status ?? ''}
+          onChange={onStatus}
+          options={['FAILED', 'SUCCEEDED', 'RUNNING', 'SENT', 'PENDING'].map(value => ({ value, label: text.states[value] ?? value }))}
+        />
+      )}
       <ResetFilters
-        active={!!(node || pipeline || search || level || code || stage)}
+        active={!!(node || pipeline || search || level || code || stage || status)}
         range={timeRange}
         onReset={() => {
           onNode?.('')
@@ -356,8 +372,10 @@ export function ObservationToolbar({
           onLevel?.('')
           onCode?.('')
           onStage?.('')
+          onStatus?.('')
         }}
       />
+      {children}
       {timeRange && (
         <>
           <span className="toolbar-space" />
@@ -374,16 +392,23 @@ export function PagedTable<T>({
   rowKey,
   initialSize = 20,
   resetKey = '',
+  emptyMessage,
+  emptyDescription,
 }: {
   columns: TableColumn<T>[]
   rows: T[]
   rowKey: (row: T, index: number) => string
   resetKey?: string
   initialSize?: number
+  emptyMessage?: string
+  emptyDescription?: string
 }) {
   const [pagination, setPagination] = useState({ key: resetKey, page: 0, size: initialSize })
   const maxPage = Math.max(0, Math.ceil(rows.length / pagination.size) - 1)
   const current = Math.min(pagination.key === resetKey ? pagination.page : 0, maxPage)
+  if (!rows.length && (emptyMessage || emptyDescription)) {
+    return <Empty message={emptyMessage} description={emptyDescription} />
+  }
   return (
     <>
       <DataTable
@@ -407,10 +432,14 @@ export function HistoryTable<T>({
   columns,
   history,
   rowKey,
+  emptyMessage,
+  emptyDescription,
 }: {
   columns: TableColumn<T>[]
   history: HistoryResult<T>
   rowKey: (row: T, index: number) => string
+  emptyMessage?: string
+  emptyDescription?: string
 }) {
   const { from, to } = history.range
   return (
@@ -431,9 +460,11 @@ export function HistoryTable<T>({
           {history.error}
         </p>
       )}
-      {(!history.loading || history.rows.length > 0) && (
-        <DataTable columns={columns} rows={history.rows} rowKey={rowKey} />
-      )}
+      {history.rows.length > 0
+        ? <DataTable columns={columns} rows={history.rows} rowKey={rowKey} />
+        : !history.loading && !history.error && !history.range.error
+          ? <Empty message={emptyMessage} description={emptyDescription} />
+          : null}
       <Pagination
         total={history.total}
         page={history.page}
@@ -462,8 +493,9 @@ function operatedRows(metric: Metric): number {
 export function MetricsPage() {
   const snapshot = useConsole((state) => state.snapshot)
   const [node, setNode] = useState('')
-  const initial = useConsole((state) => state.filter)
-  const [pipeline, setPipeline] = useState(initial)
+  const pipeline = useConsole((state) => state.filter)
+  const navigate = useConsole((state) => state.navigate)
+  const readings = useMemo(() => pipeline ? pipelineViews(snapshot).get(pipeline)?.samples : undefined, [snapshot, pipeline])
   const timeRange = useTimeRange()
   const history = useHistoryQuery<Metric>(
     'metrics',
@@ -484,7 +516,7 @@ export function MetricsPage() {
       render: (metric) =>
         snapshot.pipelines.find((pipeline) => pipeline.id === metric.pipeline_id)?.name ?? metric.pipeline_id,
     },
-    { title: text.stage, render: (metric) => metric.stage?.toUpperCase() || '—' },
+    { title: text.stage, render: (metric) => <span title={metric.stage}>{syncStageName(metric.stage)}</span> },
     { title: text.operatedRows, render: (metric) => formatNumber(operatedRows(metric)) },
     { title: text.failed, render: (metric) => formatNumber(metric.failed) },
     { title: text.skipped, render: (metric) => formatNumber(metric.skipped ?? 0) },
@@ -512,16 +544,36 @@ export function MetricsPage() {
   ]
   return (
     <>
+      <DiagnosticContext pipeline={pipeline} page="metrics" />
       <section className="panel">
         <ObservationToolbar
           snapshot={snapshot}
           node={node}
           pipeline={pipeline}
           onNode={setNode}
-          onPipeline={setPipeline}
+          onPipeline={(value) => navigate('metrics', value)}
           timeRange={timeRange}
         />
       </section>
+      {readings && (
+        <section className="panel">
+          <div className="panel-heading">
+            <h2>最新同步延迟</h2>
+            <span className="muted">不受历史时间范围限制</span>
+          </div>
+          <dl className="diagnostic-readings">
+            {(Object.keys(latencyLabels) as Dimension[]).map((dimension) => (
+              <div key={dimension}>
+                <dt>{latencyLabels[dimension]}</dt>
+                <dd>
+                  {sampleText(readings[dimension], dimension)}
+                  {readings[dimension] && <small>{formatDate(readings[dimension].at)}</small>}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </section>
+      )}
       <section className="panel chart-panel">
         <div className="panel-heading">
           <h2>{text.throughputTrend}</h2>
@@ -537,13 +589,16 @@ export function MetricsPage() {
           <MetricChart metrics={chartMetrics} range={history.range} />
         )}
       </section>
-      <section className="panel">
-        <div className="panel-heading">
-          <h2>{text.metricIntervalSamples}</h2>
-          <span className="muted">{text.metricBatchHint}</span>
-        </div>
-        <HistoryTable columns={columns} history={history} rowKey={metricKey} />
-      </section>
+      <details className="panel diagnostic-fold">
+        <summary>阶段采样明细{history.total > 0 && ` · ${formatNumber(history.total)} 条`}</summary>
+        <HistoryTable
+          columns={columns}
+          history={history}
+          rowKey={metricKey}
+          emptyMessage="所选范围内没有采样"
+          emptyDescription="扩大时间范围，或检查管道是否已启动。"
+        />
+      </details>
     </>
   )
 }

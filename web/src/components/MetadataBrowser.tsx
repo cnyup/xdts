@@ -1,65 +1,157 @@
 import { useRef, useState } from 'react'
 import type { FormEvent } from 'react'
+import { ChevronRight, Database, RefreshCw, Table2 } from 'lucide-react'
 import { text } from '../i18n'
-import type { CommandAction, DataSource } from '../model'
+import type { DataSource } from '../model'
+import { accessible } from '../navigation'
+import { activeCommand } from '../operations'
 import { useConsole } from '../store'
 import { sourceOwnerNode } from '../selectors'
-import { Modal } from './UI'
+import { Empty, Modal } from './UI'
+import '../styles/task-actions.css'
+
+type Location = { schema?: string; table?: string }
+
+function queryAction(location: Location) {
+  if (location.table) return 'list-columns'
+  return location.schema ? 'list-tables' : 'list-databases'
+}
 
 export function MetadataBrowser({ source, onClose }: { source: DataSource; onClose: () => void }) {
-  const snapshot = useConsole(state => state.snapshot)
-  const command = useConsole(state => state.command)
-  const busy = useConsole(state => state.busy)
-  const currentSource = snapshot.sources.find(item => item.id === source.id)
+  const snapshot = useConsole((state) => state.snapshot)
+  const user = useConsole((state) => state.user)
+  const command = useConsole((state) => state.command)
+  const busy = useConsole((state) => state.busy)
+  const currentSource = snapshot.sources.find((item) => item.id === source.id)
   const owner = sourceOwnerNode(snapshot, currentSource)
-  const node = currentSource?.node_id ?? ''
-  const [action, setAction] = useState<CommandAction>('list-databases')
-  const [namespace, setNamespace] = useState(source.database ?? ''), [table, setTable] = useState('')
+  const canReadResults = !!user && accessible('commands', user.role, snapshot.roles)
+  const [location, setLocation] = useState<Location>({})
+  const [namespace, setNamespace] = useState(source.database ?? '')
+  const [table, setTable] = useState('')
   const [commandID, setCommandID] = useState('')
   const [error, setError] = useState('')
-  const sequence = useRef(0)
-  const latest = commandID && snapshot.commands.find(item => item.id === commandID && item.node_id === node && item.source_id === source.id && item.action === action)
-  function reset() {
-    sequence.current++
-    setCommandID('')
+  const [submitting, setSubmitting] = useState(false)
+  const manual = useRef<HTMLDetailsElement>(null)
+  const latest = snapshot.commands.find((item) => item.id === commandID)
+  const pending = !!commandID && (!latest || activeCommand(latest))
+  const metadata = latest?.metadata
+
+  async function query(next: Location) {
+    if (!owner || busy || submitting) return
+    setLocation(next)
     setError('')
+    setCommandID('')
+    setSubmitting(true)
+    try {
+      const id = await command(owner.id, { ...next, action: queryAction(next), source_id: source.id, pipeline_id: '' }, true)
+      if (id) setCommandID(id)
+      else setError(useConsole.getState().error)
+    } finally {
+      setSubmitting(false)
+    }
   }
-  async function submit(event: FormEvent) {
+
+  function manualQuery(event: FormEvent) {
     event.preventDefault()
-    if (!owner || busy) return
-    reset()
-    const current = sequence.current
-    const id = await command(node, { action, source_id: source.id, pipeline_id: '', ...(action !== 'list-databases' ? { schema: namespace } : {}), ...(action === 'list-columns' ? { table } : {}) })
-    if (sequence.current !== current) return
-    if (id) setCommandID(id)
-    else setError(useConsole.getState().error)
+    const schema = namespace.trim()
+    const name = table.trim()
+    if (!schema) {
+      setError('请输入库名。')
+      return
+    }
+    if (manual.current) manual.current.open = false
+    void query({ schema, ...(name ? { table: name } : {}) })
   }
-  return <Modal title={`${text.metadata} · ${source.name}`} description={text.commandHint} onClose={onClose} drawer wide>
-    <form onSubmit={event => void submit(event)}>
-      <div className="dialog-body form-grid">
-        <div className="form-field"><label htmlFor="metadata-node">{text.ownerNode}</label><select id="metadata-node" value={node} disabled required><option value={node}>{owner?.name ?? '—'}</option></select><small>{text.sourceExecutionNode}</small></div>
-        <div className="form-field"><label htmlFor="metadata-action">{text.commandAction}</label>
-          <select id="metadata-action" value={action} onChange={event => { reset(); setAction(event.target.value as CommandAction) }}>
-            <option value="list-databases">{text.databases}</option><option value="list-tables">{text.tables}</option><option value="list-columns">{text.columnList}</option>
-          </select>
-        </div>
-        {!owner && <p role="alert" className="form-error full-width">{text.ownershipMissing}</p>}
-        {action !== 'list-databases' && <div className="form-field"><label htmlFor="metadata-namespace">{text.namespace}</label><input id="metadata-namespace" value={namespace} required onChange={event => { reset(); setNamespace(event.target.value); setTable('') }} /></div>}
-        {action === 'list-columns' && <div className="form-field"><label htmlFor="metadata-table">{text.tableName}</label><input id="metadata-table" value={table} required onChange={event => { reset(); setTable(event.target.value) }} /></div>}
-        {error && <p role="alert" className="form-error full-width">{error}</p>}
-        {commandID && <div className="full-width" aria-live="polite">
-          <h3>{text.metadataResult}</h3>
-          {!latest || ['PENDING', 'SENT', 'RUNNING'].includes(latest.status) ? <p className="callout">{text.metadataWaiting}</p>
-            : !latest.metadata ? <p className="form-error">{latest.message || latest.status}</p>
-              : <>
-                <div className="node-tags">{latest.metadata.schemas?.map(database => <button className="button secondary small" type="button" key={database} onClick={() => { reset(); setNamespace(database); setTable(''); setAction('list-tables') }}>{database}</button>)}</div>
-                <div className="node-tags">{latest.metadata.tables?.map(item => <button className="button secondary small" type="button" key={`${item.schema}.${item.name}`} onClick={() => { reset(); setNamespace(item.schema); setTable(item.name); setAction('list-columns') }}>{item.schema}.{item.name}</button>)}</div>
-                {latest.metadata.columns?.map(column => <p key={column.name} className="mono">{column.name} · {column.data_kind}{column.nullable ? ` · ${text.nullable}` : ''}{column.primary_key ? ` · ${text.primaryKey}` : ''}</p>)}
-                {!latest.metadata.columns?.length && !latest.metadata.tables?.length && !latest.metadata.schemas?.length && <p>{text.empty}</p>}
-              </>}
-        </div>}
+
+  return (
+    <Modal title={`浏览库表 · ${source.name}`} description="从数据库打开表，再查看列和主键。" onClose={onClose} drawer wide>
+      <div className="dialog-body task-detail">
+        {!owner || !canReadResults ? (
+          <p role="alert" className="form-error">{!owner ? text.ownershipMissing : '查看库表需要命令记录的读取权限。'}</p>
+        ) : (
+          <>
+            <nav aria-label="当前库表" className="metadata-path">
+              {location.schema ? (
+                <>
+                  <button type="button" className="text-link" disabled={busy} onClick={() => void query({})}>数据库</button>
+                  <ChevronRight size={15} aria-hidden="true" />
+                  {location.table ? (
+                    <>
+                      <button type="button" className="text-link" disabled={busy} onClick={() => void query({ schema: location.schema })}>
+                        {location.schema}
+                      </button>
+                      <ChevronRight size={15} aria-hidden="true" />
+                      <strong aria-current="location">{location.table}</strong>
+                    </>
+                  ) : <strong aria-current="location">{location.schema}</strong>}
+                </>
+              ) : <strong aria-current="location">数据库</strong>}
+            </nav>
+            <div aria-live="polite">
+              {submitting || pending ? <p className="callout">{text.metadataWaiting}</p>
+                : error ? <p role="alert" className="form-error">{error}</p>
+                  : latest && !metadata ? <p role="alert" className="form-error">{latest.message || latest.status}</p>
+                    : metadata && (
+                      <>
+                        {!!metadata.schemas?.length && (
+                          <ul className="metadata-picker">
+                            {metadata.schemas.map((schema) => (
+                              <li key={schema}>
+                                <button className="button secondary" type="button" disabled={busy} onClick={() => void query({ schema })}>
+                                  <Database size={16} aria-hidden="true" /> {schema} <ChevronRight size={15} aria-hidden="true" />
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                        {!!metadata.tables?.length && (
+                          <ul className="metadata-picker">
+                            {metadata.tables.map(({ schema, name }) => (
+                              <li key={JSON.stringify([schema, name])}>
+                                <button className="button secondary" type="button" disabled={busy} onClick={() => void query({ schema, table: name })}>
+                                  <Table2 size={16} aria-hidden="true" /> {name} <ChevronRight size={15} aria-hidden="true" />
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                        {!!metadata.columns?.length && (
+                          <dl className="entity-details metadata-columns">
+                            {metadata.columns.map((column) => (
+                              <div key={column.name}>
+                                <dt className="mono wrap">{column.name}</dt>
+                                <dd className="wrap">{column.data_kind}{column.primary_key ? ' · 主键' : ''}{column.nullable ? ' · 可空' : ''}</dd>
+                              </div>
+                            ))}
+                          </dl>
+                        )}
+                        {!metadata.schemas?.length && !metadata.tables?.length && !metadata.columns?.length && (
+                          <Empty message={location.table ? '没有可见的列' : location.schema ? '没有可见的表' : '没有可见的数据库'}
+                            description="结果取决于数据源账号可以访问的范围。" />
+                        )}
+                      </>
+                    )}
+            </div>
+            {!submitting && !pending && !metadata && (
+              <button className="button primary metadata-query" type="button" disabled={busy} onClick={() => void query(location)}>
+                {commandID || error ? '重新查询' : '查看数据库'}
+              </button>
+            )}
+            {metadata && <button className="text-link metadata-query" type="button" disabled={busy} onClick={() => void query(location)}>
+              <RefreshCw size={14} aria-hidden="true" /> 刷新当前列表
+            </button>}
+            <details className="config-fold" ref={manual}>
+              <summary>直接打开指定库表</summary>
+              <form className="form-grid" onSubmit={manualQuery}>
+                <div className="form-field"><label htmlFor="metadata-namespace">数据库</label><input id="metadata-namespace" value={namespace} required disabled={busy} onChange={(event) => setNamespace(event.target.value)} /></div>
+                <div className="form-field"><label htmlFor="metadata-table">表名（可选）</label><input id="metadata-table" value={table} disabled={busy} onChange={(event) => setTable(event.target.value)} /></div>
+                <button className="button secondary metadata-query" type="submit" disabled={busy}>打开</button>
+              </form>
+            </details>
+          </>
+        )}
       </div>
-      <div className="dialog-footer"><button className="button secondary" type="button" onClick={onClose}>{text.close}</button><button className="button primary" type="submit" disabled={busy || !owner}>{text.query}</button></div>
-    </form>
-  </Modal>
+      <div className="dialog-footer"><button className="button secondary" type="button" onClick={onClose}>{text.close}</button></div>
+    </Modal>
+  )
 }

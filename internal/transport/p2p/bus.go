@@ -9,7 +9,9 @@ import (
 
 	"google.golang.org/grpc"
 
+	"xdts.io/mysql/internal/credential"
 	"xdts.io/mysql/internal/mesh"
+	"xdts.io/mysql/internal/store"
 	"xdts.io/mysql/internal/transport"
 )
 
@@ -291,6 +293,16 @@ func NewRelay(config Config) (*Bus, error) {
 
 // NewNode starts a peer whose unprocessed deliveries survive process restarts.
 func NewNode(config Config) (*Bus, error) {
+	return newNode(config, func() (*inbox, error) { return openInbox(config.StoragePath) })
+}
+
+// NewSharedNode runs the active instance of a logical Node against its fenced
+// transport inbox and checkpoint store.
+func NewSharedNode(config Config, state *store.NodeMySQL, key *credential.Box) (*Bus, error) {
+	return newNode(config, func() (*inbox, error) { return openSharedInbox(state, key) })
+}
+
+func newNode(config Config, open func() (*inbox, error)) (*Bus, error) {
 	if err := config.Validate(false); err != nil {
 		return nil, err
 	}
@@ -298,7 +310,7 @@ func NewNode(config Config) (*Bus, error) {
 	if err != nil {
 		return nil, err
 	}
-	box, err := openInbox(config.StoragePath)
+	box, err := open()
 	if err != nil {
 		client.Close()
 		return nil, err

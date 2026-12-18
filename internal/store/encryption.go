@@ -7,7 +7,7 @@ import (
 
 // The marker and the previous generation's snapshots change atomically.
 // After the migration a plaintext value can never masquerade as a snapshot.
-func (s *SQLite) encryptRuntime(tx *gorm.DB) error {
+func (s *Runtime) encryptRuntime(tx *gorm.DB) error {
 	if err := tx.Exec("CREATE TABLE IF NOT EXISTS runtime_key (version INTEGER PRIMARY KEY, proof BLOB NOT NULL)").Error; err != nil {
 		return err
 	}

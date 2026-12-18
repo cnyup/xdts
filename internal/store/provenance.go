@@ -71,23 +71,36 @@ func (s *Scope) LookupOrigin(ctx context.Context, endpoint, gtid string) (*Origi
 
 // ReserveOrigin runs after DML and before COMMIT. A crash leaves a durable
 // fence. Neither a reader nor another attempt may guess the commit result.
-func (s *SQLite) ReserveOrigin(ctx context.Context, o Origin) error {
+func (s *Runtime) ReserveOrigin(ctx context.Context, o Origin) error {
 	if o.Endpoint == "" || o.Receipt == "" || o.Pipeline == "" {
 		return ErrOriginUnavailable
 	}
-	r := s.orm.WithContext(ctx).Exec("INSERT OR IGNORE INTO pending_origin(endpoint,edge_id,receipt,created_at) VALUES(?,?,?,?)", o.Endpoint, o.Pipeline, o.Receipt, time.Now().UnixMilli())
-	if r.Error != nil {
-		return r.Error
-	}
-	if r.RowsAffected != 1 {
-		return ErrOriginPending
-	}
-	return nil
+	return s.withORM(ctx, func(db *gorm.DB) error {
+		statement := "INSERT OR IGNORE INTO pending_origin(endpoint,edge_id,receipt,created_at) VALUES(?,?,?,?)"
+		if s.shared != nil {
+			statement = "INSERT INTO pending_origin(endpoint,edge_id,receipt,created_at) VALUES(?,?,?,?)"
+			var found bool
+			if err := db.Raw("SELECT EXISTS(SELECT 1 FROM pending_origin WHERE endpoint=? AND edge_id=? AND receipt=?)", o.Endpoint, o.Pipeline, o.Receipt).Row().Scan(&found); err != nil {
+				return err
+			}
+			if found {
+				return ErrOriginPending
+			}
+		}
+		result := db.Exec(statement, o.Endpoint, o.Pipeline, o.Receipt, time.Now().UnixMilli())
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrOriginPending
+		}
+		return nil
+	})
 }
 
 // CompleteOrigin publishes the GTID and the receipt together, removing the
 // fence only if both writes have succeeded.
-func (s *SQLite) CompleteOrigin(ctx context.Context, o Origin, receipt Item, intent string) error {
+func (s *Runtime) CompleteOrigin(ctx context.Context, o Origin, receipt Item, intent string) error {
 	if o.GTID == "" || len(o.Visited) == 0 || o.Transaction == "" || receipt.Delete {
 		return ErrOriginUnavailable
 	}
@@ -99,7 +112,7 @@ func (s *SQLite) CompleteOrigin(ctx context.Context, o Origin, receipt Item, int
 	if err != nil {
 		return err
 	}
-	return s.orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return s.transaction(ctx, func(tx *gorm.DB) error {
 		d := tx.Exec("DELETE FROM pending_origin WHERE endpoint=? AND edge_id=? AND receipt=?", o.Endpoint, o.Pipeline, o.Receipt)
 		if d.Error != nil {
 			return d.Error
@@ -118,9 +131,9 @@ func (s *SQLite) CompleteOrigin(ctx context.Context, o Origin, receipt Item, int
 }
 
 // LookupOrigin returns the transaction origin, or nil if unknown. Pending commits block lookup.
-func (s *SQLite) LookupOrigin(ctx context.Context, endpoint, gtid string) (*Origin, error) {
+func (s *Runtime) LookupOrigin(ctx context.Context, endpoint, gtid string) (*Origin, error) {
 	var item *Origin
-	err := s.orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := s.transaction(ctx, func(tx *gorm.DB) error {
 		var pending bool
 		if err := tx.Raw("SELECT EXISTS(SELECT 1 FROM pending_origin WHERE endpoint=?)", endpoint).Row().Scan(&pending); err != nil {
 			return err

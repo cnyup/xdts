@@ -136,6 +136,21 @@ func (m *Table) decodeWide(name string, value any) (any, error) {
 func (m *Table) AddColumn(name, key, dataType, definition string) error {
 	column := mysqlColumn{dataType: strings.ToLower(dataType)}
 	column.unsigned = strings.Contains(strings.ToLower(definition), "unsigned")
+	if column.dataType == "enum" || column.dataType == "set" {
+		var err error
+		column.labels, err = parseMySQLLabels(definition, column.dataType)
+		if err != nil {
+			return err
+		}
+	}
+	m.addColumn(name, column)
+	if key == "PRI" {
+		m.keys = append(m.keys, name)
+	}
+	return nil
+}
+
+func (m *Table) addColumn(name string, column mysqlColumn) {
 	switch column.dataType {
 	case "tinyint":
 		column.bits = 8
@@ -147,12 +162,6 @@ func (m *Table) AddColumn(name, key, dataType, definition string) error {
 		column.bits = 32
 	case "bigint", "bit":
 		column.bits = 64
-	case "enum", "set":
-		var err error
-		column.labels, err = parseMySQLLabels(definition, column.dataType)
-		if err != nil {
-			return err
-		}
 	}
 	if m.types == nil {
 		m.types = make(map[string]string)
@@ -161,12 +170,8 @@ func (m *Table) AddColumn(name, key, dataType, definition string) error {
 		m.details = make(map[string]mysqlColumn)
 	}
 	m.columns = append(m.columns, name)
-	m.types[name] = Category(dataType)
+	m.types[name] = Category(column.dataType)
 	m.details[name] = column
-	if key == "PRI" {
-		m.keys = append(m.keys, name)
-	}
-	return nil
 }
 
 // DecodeSQL restores an SQL result cell to its lossless transport representation.

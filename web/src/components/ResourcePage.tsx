@@ -8,7 +8,7 @@ import { Direction, PipelineInspector, PipelineState } from './Health'
 import { activeCommand, pipelineViews, needsAttention } from '../operations'
 import { FilterSelect, SearchField, ResetFilters } from './Filters'
 import { canWrite, commandFeature, entityList } from '../model'
-import type { ChannelState, CommandAction, DataSource, Entity, Node, Resource } from '../model'
+import type { ChannelState, CommandAction, DataSource, Entity, Node, Page, Resource } from '../model'
 import { text, pageTitle } from '../i18n'
 import { defaultEntity, definitions, displayValue, fieldLabel, pathValue, referenceLabel } from '../schema'
 import { useConsole } from '../store'
@@ -28,10 +28,24 @@ import { MappingDetails } from './MappingDetails'
 const stateLabel = (status: ChannelState) =>
   status === 'START' ? text.start : status === 'PAUSE' ? text.pause : text.stop
 
+const emptyHints: Record<Resource, string> = {
+  nodes: '注册节点后下载部署包。节点在能够访问 MySQL 的机器上运行。',
+  sources: '添加源库和目标库的 MySQL 连接。两个连接可以由同一个节点访问。',
+  channels: '同一通道的管道一起启动、暂停和停止。独立启停的同步任务各用一个通道。',
+  pipelines: '选择源和目标数据源、库表映射及所属通道。缺少的配置可在表单内直接新建。',
+  mappings: '明确同步哪些库表，以及数据写入目标库的哪个位置。',
+  consistency_checks: '选择已有管道检查两端数据差异。',
+  scripts: '需要过滤或转换数据时，可以给库表映射关联 Lua 脚本。',
+  users: '添加控制台账号，并按职责选择角色。',
+  alarm_rules: '为已有管道设置告警条件和通知接收人。',
+  notification_receivers: '添加钉钉、飞书、企业微信或 Webhook 接收通知。',
+}
+
 export function ResourcePage({ resource }: { resource: Resource }) {
   const snapshot = useConsole((state) => state.snapshot)
   const user = useConsole((state) => state.user)
   const initialFilter = useConsole((state) => state.filter)
+  const view = useConsole((state) => state.view)
   const navigate = useConsole((state) => state.navigate)
   const busy = useConsole((state) => state.busy)
   const runCheck = useConsole((state) => state.runCheck)
@@ -46,10 +60,12 @@ export function ResourcePage({ resource }: { resource: Resource }) {
   const [page, setPage] = useState(0)
   const [pageSize, setPageSize] = useState(10)
   const [editing, setEditing] = useState<{ entity: Entity; creating: boolean } | null>(null)
+  const [justSaved, setJustSaved] = useState<Entity | null>(null)
   const [deleting, setDeleting] = useState<Entity | null>(null)
   const [resetting, setResetting] = useState<Node | null>(null)
   const [opened, setViewing] = useState<Entity | null>(null)
-  const viewing = opened && entityList(snapshot, resource).find((item) => item.id === opened.id)
+  const viewingID = opened?.id || (view === 'details' ? initialFilter : '')
+  const viewing = viewingID ? entityList(snapshot, resource).find((item) => item.id === viewingID) : undefined
   const [stateChange, setStateChange] = useState<{ id: string; status: ChannelState } | null>(null)
   const [commandContext, setCommandContext] = useState<{
     node: Node
@@ -59,9 +75,7 @@ export function ResourcePage({ resource }: { resource: Resource }) {
   } | null>(null)
   const [metadataSource, setMetadataSource] = useState<DataSource | null>(null)
   const write = canWrite(user, resource, snapshot.roles)
-  const readable = (page: Resource | 'metrics' | 'logs' | 'positions' | 'commands') =>
-    !!user && accessible(page, user.role, snapshot.roles)
-  const view = useConsole((s) => s.view)
+  const readable = (page: Page) => !!user && accessible(page, user.role, snapshot.roles)
   const [actionError, setActionError] = useState('')
   const [role, setRole] = useState('')
   const tabs: [string, string][] =
@@ -79,6 +93,10 @@ export function ResourcePage({ resource }: { resource: Resource }) {
   const secondary = !!tabs.length && view === tabs[1]?.[0]
   const viewingMapping = resource === 'mappings' && viewing && 'source_table' in viewing ? viewing : undefined
   const list = entityList(snapshot, resource)
+  const addLabel = resource === 'nodes' ? '新建节点' : resource === 'users' ? '新建账号' : `${text.add}${pageTitle(resource)}`
+  const needsNode = ['sources', 'pipelines'].includes(resource) && readable('nodes') && !snapshot.nodes.some(node => node.enabled)
+  const needsPipeline = ['consistency_checks', 'alarm_rules'].includes(resource) && readable('pipelines') && snapshot.pipelines.length === 0
+  const canCreate = write && !needsNode && !needsPipeline
   const copyingChannels = new Set<string>()
   const pipelineCounts = new Map<string, number>()
   if (resource === 'channels') {
@@ -152,33 +170,36 @@ export function ResourcePage({ resource }: { resource: Resource }) {
       (path) => path !== 'status' && displayValue(snapshot, resource, entity, path).toLocaleLowerCase().includes(term),
     )
   })
-  function create() {
+  function newEntity() {
     let entity = defaultEntity(resource)
     if (relation && relationField && !focused) entity = { ...entity, [relationField]: relation }
-    setEditing({ entity, creating: true })
+    return entity
   }
+  function create() {
+    setEditing({ entity: newEntity(), creating: true })
+  }
+  function closeEditor() {
+    setEditing(null)
+    if (view === 'new') navigate(resource, initialFilter, '', true)
+  }
+  function closeDetails() {
+    setViewing(null)
+    if (view === 'details') navigate(resource, initialFilter, '', true)
+  }
+  const activeEditor = editing ?? (canCreate && view === 'new' ? { entity: newEntity(), creating: true } : undefined)
   const maxPage = Math.max(0, Math.ceil(filtered.length / pageSize) - 1)
   const currentPage = Math.min(page, maxPage)
-  const paths =
-    resource === 'pipelines' ? ['name', 'route', 'status', 'mapping_ids', 'policy'] : definitions[resource].columns
+  const paths = resource === 'pipelines' ? ['name', 'route', 'status', 'mapping_ids']
+    : resource === 'nodes' ? ['name', 'status', 'last_seen']
+      : resource === 'channels' ? ['name', 'status'] : definitions[resource].columns
   const columns: TableColumn<Entity>[] = paths.map((path, index) => ({
-    title: path === 'route' ? '源库 → 目标库' : path === 'policy' ? '同步策略' : fieldLabel(resource, path),
+    title: path === 'route' ? '源库 → 目标库' : fieldLabel(resource, path),
     render: (entity) => {
       const value = displayValue(snapshot, resource, entity, path)
       const view = views?.get(entity.id)
       if (view) {
         if (path === 'status') return <PipelineState row={view} />
         if (path === 'route') return <Direction row={view} />
-        if (path === 'policy')
-          return (
-            <div className="entity-name">
-              <strong>{view.pipeline.parameters.sync_ddl ? 'DML + DDL' : 'DML'}</strong>
-              <span>
-                {view.pipeline.parameters.conflict_policy}
-                {view.pipeline.parameters.dry_run && ' · 试运行'}
-              </span>
-            </div>
-          )
       }
       if (path === 'status') return <Badge value={stateOf(entity)} />
       if (path === 'enabled') return <Badge value={pathValue(entity, 'enabled') ? 'ENABLED' : 'DISABLED'} />
@@ -205,15 +226,11 @@ export function ResourcePage({ resource }: { resource: Resource }) {
             <button className="text-link" onClick={() => setViewing(entity)}>
               {value}
             </button>
-            {view && readable('channels') ? (
+            {view && readable('channels') && (
               <button className="entity-ref" onClick={() => navigate('channels', view.pipeline.channel_id)}>
                 {view.channel?.name || '未绑定通道'}
                 <ArrowUpRight size={12} />
               </button>
-            ) : (
-              <span className="mono" title={entity.id}>
-                {entity.id}
-              </span>
             )}
           </div>
         )
@@ -247,25 +264,6 @@ export function ResourcePage({ resource }: { resource: Resource }) {
       return <span className={path.includes('nodes') ? 'node-tags' : ''}>{value}</span>
     },
   }))
-  if (resource === 'nodes')
-    columns.splice(2, 0, {
-      title: text.systemInfo,
-      render: (entity) => {
-        const info = (entity as Node).system
-        return info ? (
-          <div className="entity-name">
-            <strong>
-              {info.os} / {info.architecture}
-            </strong>
-            <span>
-              {text.cpus} {info.cpus} · {text.workers} {info.workers}
-            </span>
-          </div>
-        ) : (
-          '—'
-        )
-      },
-    })
   if (resource === 'channels' && readable('pipelines'))
     columns.splice(2, 0, {
       title: '关联管道',
@@ -285,6 +283,7 @@ export function ResourcePage({ resource }: { resource: Resource }) {
       const title = referenceLabel(snapshot, resource, entity.id)
       const running = stateOf(entity) === 'START'
       const status = running ? 'PAUSE' : 'START'
+      const emptyChannel = resource === 'channels' && readable('pipelines') && !pipelineCounts.has(entity.id)
       const commands = [
         ['full-sync', text.fullSync],
         ['cancel-full-sync', text.cancelFullSync],
@@ -305,7 +304,12 @@ export function ResourcePage({ resource }: { resource: Resource }) {
         (resource === 'nodes' && (readable('sources') || canWrite(user, 'commands', snapshot.roles)))
       return (
         <div className="row-actions">
-          {resource === 'channels' && write && (
+          {emptyChannel && canWrite(user, 'pipelines', snapshot.roles) && (
+            <button className="text-link" onClick={() => navigate('pipelines', entity.id, 'new')}>
+              <Plus size={14} />添加管道
+            </button>
+          )}
+          {resource === 'channels' && write && !emptyChannel && (
             <button
               className="text-link"
               disabled={busy || stateOf(entity) === 'FULL_SYNC'}
@@ -364,9 +368,6 @@ export function ResourcePage({ resource }: { resource: Resource }) {
               {text.testSource}
             </button>
           )}
-          <button className="text-link" onClick={() => setViewing(entity)}>
-            {text.details}
-          </button>
           {more && (
             <ActionMenu label={title}>
               {write && (
@@ -491,9 +492,30 @@ export function ResourcePage({ resource }: { resource: Resource }) {
     },
   })
 
+  const emptyList = !secondary && list.length === 0
+  const createBlockedBy = needsNode ? 'nodes' : needsPipeline ? 'pipelines' : undefined
+  const blockedTitle = needsNode ? '先部署节点' : needsPipeline ? '先创建同步管道' : ''
+  const savedOwner = justSaved && 'host' in justSaved ? sourceOwnerNode(snapshot, justSaved) : undefined
+  const savedTitle = justSaved && 'name' in justSaved ? justSaved.name : ''
+
   const listContent = (
     <>
-      {!(resource === 'scripts' && secondary) && (
+      {emptyList && (
+        <section className="panel setup-empty">
+          <h2>{write && createBlockedBy ? blockedTitle : `还没有${pageTitle(resource)}`}</h2>
+          <p>{write && needsNode ? '数据源由所属节点访问。先注册节点并生成部署包。' : write && needsPipeline ? '该配置需要绑定到已有同步管道。' : emptyHints[resource]}</p>
+          <div className="row-actions">
+            {canCreate && <button className="button primary" onClick={create}><Plus size={16} />{addLabel}</button>}
+            {write && createBlockedBy && (
+              <button className="button primary" onClick={() => navigate(createBlockedBy)}>
+                {needsNode ? '打开节点管理' : '打开同步管道'}<ArrowUpRight size={15} />
+              </button>
+            )}
+            {resource === 'scripts' && <button className="button secondary" onClick={() => navigate('scripts', '', 'guide')}>查看脚本示例</button>}
+          </div>
+        </section>
+      )}
+      {!emptyList && !(resource === 'scripts' && secondary) && (
         <section className="panel resource-panel">
           <div className="table-toolbar">
             <SearchField
@@ -618,19 +640,48 @@ export function ResourcePage({ resource }: { resource: Resource }) {
   return (
     <>
       <PageHeading page={resource}>
-        {resource === 'pipelines' && (
+        {resource === 'pipelines' && list.length > 0 && readable('topology') && (
           <button className="button secondary" onClick={() => navigate('topology')}>
             同步拓扑
           </button>
         )}
-        {write && (
+        {canCreate && !emptyList && (
           <button className="button primary" onClick={create}>
             <Plus size={16} />
-            {text.add}
-            {resource === 'nodes' ? text.node : resource === 'users' ? text.account : pageTitle(resource)}
+            {addLabel}
           </button>
         )}
       </PageHeading>
+      {write && createBlockedBy && !emptyList && (
+        <section className="panel setup-next">
+          <div><strong>{blockedTitle}</strong><p>现有配置可继续查看。新增配置需要先补齐依赖。</p></div>
+          <button className="button secondary" onClick={() => navigate(createBlockedBy)}>{needsNode ? '打开节点管理' : '打开同步管道'}</button>
+        </section>
+      )}
+      {justSaved && savedTitle && ['nodes', 'sources', 'channels', 'mappings', 'pipelines'].includes(resource) && (
+        <section className="panel setup-next" aria-label="下一步">
+          <div>
+            <strong>{resource === 'nodes' ? `部署 ${savedTitle}` : `已创建 ${savedTitle}`}</strong>
+            <p>{resource === 'nodes' ? <>下载并解压部署包，在节点机器上运行 <code>./xdts node --config node.yaml</code>。</>
+              : resource === 'sources' ? '在所属节点测试能否连接 MySQL，再创建同步管道。'
+                : resource === 'channels' ? '添加从源库到目标库的同步管道。'
+                  : resource === 'mappings' ? '在管道中选择这条映射以同步对应的表。'
+                    : '需要复制已有数据时，先执行全量同步。只同步后续变更时，在所属通道启动增量。'}</p>
+          </div>
+          <div className="row-actions">
+            {resource === 'nodes' && <button className="button primary" disabled={busy} onClick={() => void downloadNode(justSaved.id)}><Download size={15} />{text.downloadNodePackage}</button>}
+            {resource === 'sources' && savedOwner && <button className="button secondary" disabled={busy} onClick={() => setCommandContext({ node: savedOwner, action: 'test-source', source: justSaved.id })}>{text.testSource}</button>}
+            {resource === 'sources' && snapshot.sources.length < 2 && <button className="button primary" onClick={create}>添加另一个数据源</button>}
+            {(['channels', 'mappings'].includes(resource) || (resource === 'sources' && snapshot.sources.length >= 2)) &&
+              readable('pipelines') && canWrite(user, 'pipelines', snapshot.roles) && (
+                <button className="button primary" onClick={() => navigate('pipelines', resource === 'channels' ? justSaved.id : '', 'new')}>新建同步管道</button>
+              )}
+            {resource === 'pipelines' && readable('fullsync') && <button className="button primary" onClick={() => navigate('fullsync', justSaved.id)}>前往全量同步</button>}
+            {resource === 'pipelines' && 'channel_id' in justSaved && readable('channels') && <button className="button secondary" onClick={() => navigate('channels', justSaved.channel_id)}>管理所属通道</button>}
+            <button type="button" className="icon-button" aria-label="关闭下一步提示" onClick={() => setJustSaved(null)}><X size={17} /></button>
+          </div>
+        </section>
+      )}
       {tabs.length ? (
         <PageTabs
           standalone
@@ -645,13 +696,14 @@ export function ResourcePage({ resource }: { resource: Resource }) {
         listContent
       )}
       {metadataSource && <MetadataBrowser source={metadataSource} onClose={() => setMetadataSource(null)} />}
-      {editing && (
+      {activeEditor && (
         <EntityEditor
           resource={resource}
-          entity={editing.entity}
-          creating={editing.creating}
-          onClose={() => setEditing(null)}
-          onSaved={() => {
+          entity={activeEditor.entity}
+          creating={activeEditor.creating}
+          onClose={closeEditor}
+          onSaved={(saved) => {
+            if (activeEditor.creating) setJustSaved(saved)
             if (secondary) navigate(resource, initialFilter)
           }}
         />
@@ -660,20 +712,18 @@ export function ResourcePage({ resource }: { resource: Resource }) {
         <Modal
           title={viewingMapping ? text.mappingDetails : referenceLabel(snapshot, resource, viewing.id)}
           description={viewingMapping ? text.descriptions.mappings : undefined}
-          onClose={() => setViewing(null)}
+          onClose={closeDetails}
           drawer
           wide
           className={viewingMapping ? 'mapping-dialog' : undefined}
         >
           <div className="dialog-body">
-            <p className="entity-id">
-              {text.id} · {viewing.id}
-            </p>
             {views?.has(viewing.id) && <PipelineInspector row={views.get(viewing.id)!} />}
             {viewingMapping ? (
               <MappingDetails mapping={viewingMapping} snapshot={snapshot} />
             ) : (
-              <>
+              <details className="config-fold setup-technical" open={resource !== 'pipelines'}>
+                <summary>{resource === 'pipelines' ? '管道配置' : '配置详情'}</summary>
                 <dl className="entity-details">
                   {definitions[resource].fields
                     .filter((field) => field.kind !== 'password' && (field.visible?.(viewing) ?? true))
@@ -759,11 +809,15 @@ export function ResourcePage({ resource }: { resource: Resource }) {
                     </dl>
                   </>
                 )}
-              </>
+              </details>
             )}
+            <details className="config-fold setup-technical">
+              <summary>资源标识</summary>
+              <p className="mono wrap px-4 py-3">{viewing.id}</p>
+            </details>
           </div>
           <div className="dialog-footer">
-            <button className="button secondary" aria-label="返回列表" onClick={() => setViewing(null)}>
+            <button className="button secondary" aria-label="返回列表" onClick={closeDetails}>
               {text.close}
             </button>
             {write && (
@@ -771,7 +825,7 @@ export function ResourcePage({ resource }: { resource: Resource }) {
                 className="button primary"
                 disabled={busy}
                 onClick={() => {
-                  setViewing(null)
+                  closeDetails()
                   setEditing({ entity: viewing, creating: false })
                 }}
               >

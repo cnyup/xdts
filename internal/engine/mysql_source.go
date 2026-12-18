@@ -154,7 +154,7 @@ func (e *Engine) readBinlog(ctx context.Context, source *corev1alpha1.DataSource
 	var transactionOrigin *receiptOrigin
 	receiptSchema := source.GetProperties()[database.AtomicReceiptSchemaProperty]
 	var commitTime time.Time
-	metadata := make(map[string]tableMetadata)
+	metadata := binlogSchema{tables: make(map[ddlTable]binlogTableDefinition)}
 
 	lastCheckpoint := time.Now()
 	var pendingCheckpoint = &corev1alpha1.Position{}
@@ -374,7 +374,7 @@ func (e *Engine) readBinlog(ctx context.Context, source *corev1alpha1.DataSource
 				if len(events) > 0 || transactionOrigin != nil {
 					return errors.New("ddl encountered before transaction commit")
 				}
-				metadata = make(map[string]tableMetadata)
+				clear(metadata.tables)
 				if e.config.Pipeline.Parameters.SyncDdl {
 					selected, selectErr := e.sourceDDLEvents(string(data.Query), string(data.Schema), time.Unix(int64(event.Header.Timestamp), 0).UTC())
 					if selectErr != nil {
@@ -401,6 +401,9 @@ func (e *Engine) readBinlog(ctx context.Context, source *corev1alpha1.DataSource
 			}
 		case *replication.RowsEvent:
 			inTransaction = true
+			if data.Table == nil {
+				return errors.New("binlog row event has no table map")
+			}
 			schema, table := string(data.Table.Schema), string(data.Table.Table)
 			if receiptSchema != "" && schema == receiptSchema && table == loadReceiptTable && isReceiptInsert(event.Header.EventType) {
 				if transactionOrigin != nil {
@@ -422,38 +425,35 @@ func (e *Engine) readBinlog(ctx context.Context, source *corev1alpha1.DataSource
 			if pair == nil {
 				continue
 			}
-			key := schema + "." + table
-			meta, ok := metadata[key]
-			if !ok {
-				meta, err = e.readTableMetadata(ctx, source, schema, table)
-				if err != nil {
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					if e.config.Pipeline.Parameters.SkipSelectException && isSkippableMetadataError(err) {
-						skippedRows := len(data.Rows)
-						if event.Header.EventType == replication.UPDATE_ROWS_EVENTv0 || event.Header.EventType == replication.UPDATE_ROWS_EVENTv1 || event.Header.EventType == replication.UPDATE_ROWS_EVENTv2 || event.Header.EventType == replication.PARTIAL_UPDATE_ROWS_EVENT {
-							skippedRows /= 2
-						}
-						transactionSkipped += int64(skippedRows)
-						slog.Warn("source metadata event skipped", slog.String("pipeline_id", e.config.Pipeline.Id), slog.String("namespace", schema), slog.String("table", table), slog.Int("rows", len(data.Rows)))
-						continue
-					}
-					return err
+			meta, err := metadata.table(ctx, e, source, data.Table)
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
 				}
-				metadata[key] = meta
+				if e.config.Pipeline.Parameters.SkipSelectException && isSkippableMetadataError(err) {
+					skippedRows := len(data.Rows)
+					if isBinlogUpdate(event.Header.EventType) {
+						skippedRows /= 2
+					}
+					transactionSkipped += int64(skippedRows)
+					slog.Warn("source metadata event skipped", slog.String("pipeline_id", e.config.Pipeline.Id), slog.String("namespace", schema), slog.String("table", table), slog.Int("rows", len(data.Rows)))
+					continue
+				}
+				return err
 			}
-			// The columns of the rows are those of the table as it was when they were written,
-			// and the definition is those of the table as it is.
+			// With MINIMAL metadata the source table supplies names and labels.
+			// Reject mismatches the table map makes visible before decoding a row.
 			columnsChanged := meta.definition.ColumnCount() != int(data.ColumnCount)
-			mismatch := "the number of columns changed"
-			if !columnsChanged {
+			mismatch := ""
+			if columnsChanged {
+				mismatch = "the number of columns changed"
+			} else if len(data.Table.ColumnName) == 0 {
 				mismatch = meta.tableMapMismatch(data.Table)
 			}
 			if columnsChanged || mismatch != "" {
 				if e.config.Pipeline.Parameters.SkipSelectException {
 					skippedRows := len(data.Rows)
-					if event.Header.EventType == replication.UPDATE_ROWS_EVENTv0 || event.Header.EventType == replication.UPDATE_ROWS_EVENTv1 || event.Header.EventType == replication.UPDATE_ROWS_EVENTv2 || event.Header.EventType == replication.PARTIAL_UPDATE_ROWS_EVENT {
+					if isBinlogUpdate(event.Header.EventType) {
 						skippedRows /= 2
 					}
 					transactionSkipped += int64(skippedRows)
@@ -504,6 +504,15 @@ func (e *Engine) readBinlog(ctx context.Context, source *corev1alpha1.DataSource
 				}
 			}
 		}
+	}
+}
+
+func isBinlogUpdate(eventType replication.EventType) bool {
+	switch eventType {
+	case replication.UPDATE_ROWS_EVENTv0, replication.UPDATE_ROWS_EVENTv1, replication.UPDATE_ROWS_EVENTv2, replication.PARTIAL_UPDATE_ROWS_EVENT:
+		return true
+	default:
+		return false
 	}
 }
 

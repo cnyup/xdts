@@ -6,6 +6,16 @@ function positionText(position?: Position) {
   return [position?.file && `${position.file}:${position.offset}`, position?.gtid].filter(Boolean).join(' · ')
 }
 
+export function FullSyncSummary({ command }: { command: Command }) {
+  const progress = command.full_sync
+  if (!progress) return null
+  return (
+    <span className="wrap">
+      {text.fullSyncStages[progress.stage] ?? progress.stage} · 已写入 {formatNumber(progress.loaded_rows)} 行
+    </span>
+  )
+}
+
 export function FullSyncProgress({ command }: { command: Command }) {
   const progress = command.full_sync
   if (!progress) return null

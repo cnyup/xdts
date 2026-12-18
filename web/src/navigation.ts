@@ -28,53 +28,50 @@ interface Item {
   page: Page
   icon: LucideIcon
 }
-export const navigation: { label: string; items: Item[] }[] = [
+export const navigation: { id: string; label: string; items: Item[]; collapsed?: boolean }[] = [
   {
+    id: 'work',
     label: '工作台',
     items: [
       { page: 'overview', icon: LayoutDashboard },
-      { page: 'topology', icon: Network },
-    ],
-  },
-  {
-    label: '数据同步',
-    items: [
-      { page: 'channels', icon: Layers },
       { page: 'pipelines', icon: Workflow },
-      { page: 'mappings', icon: Table2 },
       { page: 'fullsync', icon: HardDriveDownload },
       { page: 'consistency_checks', icon: ScanLine },
     ],
   },
   {
-    label: '连接与资源',
+    id: 'configuration',
+    label: '接入与配置',
+    collapsed: true,
     items: [
-      { page: 'sources', icon: Database },
       { page: 'nodes', icon: Radio },
-      { page: 'transport', icon: GitFork },
+      { page: 'sources', icon: Database },
+      { page: 'mappings', icon: Table2 },
+      { page: 'channels', icon: Layers },
       { page: 'scripts', icon: FileCode },
     ],
   },
   {
-    label: '监控与运维',
-    items: [
-      { page: 'metrics', icon: ChartNoAxesCombined },
-      { page: 'positions', icon: FileClock },
-      { page: 'logs', icon: ScrollText },
-      { page: 'commands', icon: SquareTerminal },
-    ],
-  },
-  {
-    label: '告警中心',
+    id: 'operations',
+    label: '监控与排障',
+    collapsed: true,
     items: [
       { page: 'alarms', icon: Bell },
-      { page: 'alarm_rules', icon: BellRing },
-      { page: 'notification_receivers', icon: Send },
+      { page: 'topology', icon: Network },
+      { page: 'logs', icon: ScrollText },
+      { page: 'metrics', icon: ChartNoAxesCombined },
+      { page: 'positions', icon: FileClock },
+      { page: 'commands', icon: SquareTerminal },
+      { page: 'transport', icon: GitFork },
     ],
   },
   {
-    label: '系统管理',
+    id: 'administration',
+    label: '管理设置',
+    collapsed: true,
     items: [
+      { page: 'alarm_rules', icon: BellRing },
+      { page: 'notification_receivers', icon: Send },
       { page: 'users', icon: Users },
       { page: 'roles', icon: ShieldUser },
       { page: 'audit', icon: ShieldCheck },

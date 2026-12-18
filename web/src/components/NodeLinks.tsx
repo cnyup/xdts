@@ -1,14 +1,16 @@
 import { useState } from 'react'
 import { ArrowRight, Network, Route as RouteIcon } from 'lucide-react'
 import { useConsole } from '../store'
-import { formatDate } from '../format'
+import { formatDate, formatNumber } from '../format'
 import { text } from '../i18n'
 import { referenceLabel } from '../schema'
 import type { NodeReport } from '../stores/relayStore'
 import { FilterSelect, ResetFilters, SearchField } from './Filters'
-import { Badge, Empty } from './UI'
+import { Badge, Modal } from './UI'
 import type { TableColumn } from './UI'
 import { PagedTable } from './Telemetry'
+import { DiagnosticContext } from './DiagnosticContext'
+import { accessible } from '../navigation'
 
 type LinkRow = {
   id: string
@@ -28,13 +30,17 @@ const modes = {
   local: '同一节点',
   idle: '未建连',
   unknown: '等待上报',
-  changing: '两端记录不同',
+  changing: '两端上报不一致',
 }
 
+const linkKey = (row: LinkRow) => JSON.stringify([row.id, row.origin, row.target])
+
 export function NodeLinks({ reports, manager }: { reports: NodeReport[]; manager: string }) {
-  const { snapshot, navigate } = useConsole()
+  const { snapshot, navigate, filter: pipeline, user } = useConsole()
   const [search, setSearch] = useState('')
   const [mode, setMode] = useState('')
+  const [selected, setSelected] = useState('')
+  const canRead = (page: 'logs' | 'topology' | 'pipelines') => user && accessible(page, user.role, snapshot.roles)
   const term = search.trim().toLowerCase()
   const label = (id: string) => (id === manager ? '管理端' : referenceLabel(snapshot, 'nodes', id))
   const byNode = new Map(reports.map((r) => [r.node_id, r]))
@@ -78,29 +84,36 @@ export function NodeLinks({ reports, manager }: { reports: NodeReport[]; manager
         rows.push(path)
       }
   }
-  const filtered = rows.filter(
-    (row) =>
-      (!mode || row.mode === mode) &&
-      [
-        row.id,
-        referenceLabel(snapshot, 'pipelines', row.id),
-        row.origin,
-        row.target,
-        row.via,
-        label(row.origin),
-        label(row.target),
-        row.via && label(row.via),
-        modes[row.mode],
-      ].some((s) => s?.toLowerCase().includes(term)),
-  )
+  const filtered = rows
+    .filter(
+      (row) =>
+        (!pipeline || pipeline === row.id) &&
+        (!mode || row.mode === mode) &&
+        [
+          row.id,
+          referenceLabel(snapshot, 'pipelines', row.id),
+          row.origin,
+          row.target,
+          row.via,
+          label(row.origin),
+          label(row.target),
+          row.via && label(row.via),
+          modes[row.mode],
+        ].some((s) => s?.toLowerCase().includes(term)),
+    )
+    .toSorted((left, right) => Number(right.mode === 'changing') - Number(left.mode === 'changing'))
+  const detail = rows.find((row) => linkKey(row) === selected)
   const columns: TableColumn<LinkRow>[] = [
     {
       title: text.pipeline,
-      render: (row) => (
-        <button className="text-link" onClick={() => navigate('pipelines', row.id)}>
-          {referenceLabel(snapshot, 'pipelines', row.id)}
-        </button>
-      ),
+      render: (row) =>
+        canRead('pipelines') ? (
+          <button className="text-link" onClick={() => navigate('pipelines', row.id)}>
+            {referenceLabel(snapshot, 'pipelines', row.id)}
+          </button>
+        ) : (
+          referenceLabel(snapshot, 'pipelines', row.id)
+        ),
     },
     {
       title: '采集节点 → 写入节点',
@@ -130,72 +143,114 @@ export function NodeLinks({ reports, manager }: { reports: NodeReport[]; manager
           <span className="muted">{modes[row.mode]}</span>
         ),
     },
-    { title: '会话流数', render: (row) => row.streams ?? '—' },
-    { title: 'RTT', render: (row) => (row.rtt === undefined ? '—' : row.rtt + ' ms') },
-    {
-      title: '最近上报',
-      render: (row) =>
-        row.received ? (
-          <div className="entity-name">
-            <span>{label(row.from!)}</span>
-            <span>{formatDate(row.received)}</span>
-          </div>
-        ) : (
-          '—'
-        ),
-    },
     {
       title: text.actions,
       render: (row) => (
-        <button className="text-link" onClick={() => navigate('logs', row.id, 'etl')}>
-          ETL 追踪
-        </button>
+        <div className="diagnostic-actions">
+          <button className="text-link small" onClick={() => setSelected(linkKey(row))}>
+            连接详情
+          </button>
+          {canRead('logs') && (
+            <button className="text-link small" onClick={() => navigate('logs', row.id, 'etl')}>
+              追踪批次
+            </button>
+          )}
+        </div>
       ),
     },
   ]
   return (
-    <section className="panel">
-      <div className="panel-heading">
-        <h2>管道连接路径</h2>
-        <span>按采集和写入节点配对展示。多条管道可以共享同一会话。</span>
-      </div>
-      <div className="table-toolbar">
-        <SearchField label="搜索管道或节点" placeholder="搜索管道、节点或中继" value={search} onChange={setSearch} />
-        <FilterSelect
-          label="连接方式"
-          value={mode}
-          onChange={setMode}
-          options={Object.entries(modes).map(([value, label]) => ({ value, label }))}
-        />
-        <ResetFilters
-          active={!!(mode || search)}
-          onReset={() => {
-            setMode('')
-            setSearch('')
-          }}
-        />
-        <span className="toolbar-space" />
-        <button className="text-link" onClick={() => navigate('topology')}>
-          <Network size={15} />
-          同步拓扑
-        </button>
-      </div>
-      {filtered.length ? (
+    <>
+      <DiagnosticContext pipeline={pipeline} page="transport" />
+      <section className="panel">
+        <div className="panel-heading">
+          <h2>管道连接路径</h2>
+          <span>查看实际经过的节点与中继</span>
+        </div>
+        <div className="table-toolbar">
+          <SearchField label="搜索管道或节点" placeholder="搜索管道、节点或中继" value={search} onChange={setSearch} />
+          <FilterSelect
+            label="连接方式"
+            value={mode}
+            onChange={setMode}
+            options={Object.entries(modes).map(([value, label]) => ({ value, label }))}
+          />
+          <ResetFilters
+            active={!!(mode || search || pipeline)}
+            onReset={() => {
+              setMode('')
+              setSearch('')
+              if (pipeline) navigate('transport')
+            }}
+          />
+          <span className="toolbar-space" />
+          {canRead('topology') && (
+            <button className="text-link" onClick={() => navigate('topology', pipeline)}>
+              <Network size={15} />
+              同步拓扑
+            </button>
+          )}
+        </div>
         <PagedTable
           rows={filtered}
           columns={columns}
-          rowKey={(r) => JSON.stringify([r.id, r.origin, r.target])}
-          resetKey={JSON.stringify([search, mode])}
+          rowKey={linkKey}
+          resetKey={JSON.stringify([search, mode, pipeline])}
+          emptyMessage={rows.length ? '没有符合筛选条件的路径' : '暂无管道路径'}
+          emptyDescription={
+            rows.length ? '清除筛选可以查看其他节点的路径。' : '管道配置源和目标数据源后会显示两端节点。'
+          }
         />
-      ) : (
-        <Empty
-          message={rows.length ? text.noMatches : '暂无管道连接'}
-          description={rows.length ? '请更改筛选条件。' : '为管道指定源端和目标端节点后可查看路径。'}
-        />
+        {filtered.some((row) => row.mode === 'idle' || row.mode === 'changing') && (
+          <p className="peer-note">空闲管道可能暂时没有连接。两端上报不一致时，稍后刷新可确认连接是否正在切换。</p>
+        )}
+      </section>
+      {detail && (
+        <Modal
+          title="管道连接详情"
+          description={referenceLabel(snapshot, 'pipelines', detail.id)}
+          onClose={() => setSelected('')}
+        >
+          <div className="dialog-body">
+            <dl className="entity-details">
+              <div>
+                <dt>采集节点</dt>
+                <dd>{label(detail.origin)}</dd>
+              </div>
+              <div>
+                <dt>写入节点</dt>
+                <dd>{label(detail.target)}</dd>
+              </div>
+              <div>
+                <dt>连接方式</dt>
+                <dd>{modes[detail.mode]}</dd>
+              </div>
+              {detail.via && (
+                <div>
+                  <dt>中继节点</dt>
+                  <dd>{label(detail.via)}</dd>
+                </div>
+              )}
+              <div>
+                <dt>活跃数据流</dt>
+                <dd>{detail.streams ?? '—'}</dd>
+              </div>
+              <div>
+                <dt>网络往返延迟</dt>
+                <dd>{detail.rtt === undefined ? '—' : `${formatNumber(detail.rtt)} ms`}</dd>
+              </div>
+              <div>
+                <dt>上报节点</dt>
+                <dd>{detail.from ? label(detail.from) : '—'}</dd>
+              </div>
+              <div>
+                <dt>最近上报</dt>
+                <dd>{formatDate(detail.received ?? '')}</dd>
+              </div>
+            </dl>
+          </div>
+        </Modal>
       )}
-      <p className="peer-note">
-        数据节点约每 5 秒上报一次，15 秒未收到上报后不再沿用旧路径。未建连可能是管道空闲，连接状态不能证明数据已写入。
-      </p>
-    </section>
+    </>
   )
 }

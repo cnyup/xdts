@@ -58,15 +58,19 @@ type snapshotChunk struct {
 // TableName maps the row to runtime_chunks.
 func (snapshotChunk) TableName() string { return "runtime_chunks" }
 
-// SQLite is owned by one manager or node. It keeps no references to caller data.
-type SQLite struct {
+// Runtime keeps encoded state independently of its callers.
+type Runtime struct {
 	key     *credential.Box
 	orm     *gorm.DB
 	barrier barrierGate
+	shared  *NodeMySQL
 }
 
+// SQLite uses the local private database for runtime state.
+type SQLite struct{ *Runtime }
+
 // Load decodes a saved snapshot into value and reports whether key exists.
-func (s *SQLite) Load(key string, value any) (bool, error) {
+func (s *Runtime) Load(key string, value any) (bool, error) {
 	if err := validateKey(key); err != nil {
 		return false, err
 	}
@@ -74,7 +78,7 @@ func (s *SQLite) Load(key string, value any) (bool, error) {
 	defer cancel()
 	var payload []byte
 	var found bool
-	err := s.orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := s.transaction(ctx, func(tx *gorm.DB) error {
 		var err error
 		payload, found, err = readSnapshot(tx, key)
 		return err
@@ -101,12 +105,12 @@ func (s *SQLite) Load(key string, value any) (bool, error) {
 }
 
 // Save atomically persists the encoded snapshot, including any body chunks.
-func (s *SQLite) Save(key string, value any) error {
+func (s *Runtime) Save(key string, value any) error {
 	return s.Apply([]Item{{Key: key, Value: value}})
 }
 
 // Apply atomically saves or deletes every item in one transaction.
-func (s *SQLite) Apply(items []Item) error {
+func (s *Runtime) Apply(items []Item) error {
 	payloads := make([][]byte, len(items))
 	for i, item := range items {
 		if err := validateKey(item.Key); err != nil {
@@ -126,7 +130,7 @@ func (s *SQLite) Apply(items []Item) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := s.orm.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := s.transaction(ctx, func(tx *gorm.DB) error {
 		for i, item := range items {
 			var err error
 			if item.Delete {
@@ -147,7 +151,7 @@ func (s *SQLite) Apply(items []Item) error {
 }
 
 // Delete atomically removes a snapshot and its chunks; a missing key succeeds.
-func (s *SQLite) Delete(key string) error {
+func (s *Runtime) Delete(key string) error {
 	if err := validateKey(key); err != nil {
 		return err
 	}
@@ -155,16 +159,18 @@ func (s *SQLite) Delete(key string) error {
 }
 
 // Keys lists snapshot identities for an offline, bounded-document conversion.
-func (s *SQLite) Keys(prefix string) ([]string, error) {
+func (s *Runtime) Keys(prefix string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var keys []string
-	err := s.orm.WithContext(ctx).Model(&snapshotRow{}).Where("substr(id, 1, ?) = ?", len(prefix), prefix).Order("id").Pluck("id", &keys).Error
+	err := s.withORM(ctx, func(db *gorm.DB) error {
+		return db.Model(&snapshotRow{}).Where("substr(id, 1, ?) = ?", len(prefix), prefix).Order("id").Pluck("id", &keys).Error
+	})
 	return keys, err
 }
 
 // KeysInRange reads an ordered page from the primary-key index.
-func (s *SQLite) KeysInRange(ctx context.Context, start, end string, limit int) ([]string, error) {
+func (s *Runtime) KeysInRange(ctx context.Context, start, end string, limit int) ([]string, error) {
 	if err := validateKey(start); err != nil {
 		return nil, err
 	}
@@ -175,17 +181,36 @@ func (s *SQLite) KeysInRange(ctx context.Context, start, end string, limit int) 
 		return nil, errors.New("invalid runtime key range")
 	}
 	var keys []string
-	err := s.orm.WithContext(ctx).Model(&snapshotRow{}).Where("id >= ? AND id < ?", start, end).Order("id").Limit(limit).Pluck("id", &keys).Error
+	err := s.withORM(ctx, func(db *gorm.DB) error {
+		return db.Model(&snapshotRow{}).Where("id >= ? AND id < ?", start, end).Order("id").Limit(limit).Pluck("id", &keys).Error
+	})
 	return keys, err
 }
 
 // Close releases the runtime database.
-func (s *SQLite) Close() error {
+func (s *Runtime) Close() error {
+	if s.shared != nil {
+		return nil // The Node service owns the shared database and its lease.
+	}
 	sqlDB, err := s.orm.DB()
 	if err != nil {
 		return err
 	}
 	return sqlDB.Close()
+}
+
+func (s *Runtime) transaction(ctx context.Context, operation func(*gorm.DB) error) error {
+	if s.shared != nil {
+		return s.shared.Transaction(ctx, operation)
+	}
+	return s.orm.WithContext(ctx).Transaction(operation)
+}
+
+func (s *Runtime) withORM(ctx context.Context, operation func(*gorm.DB) error) error {
+	if s.shared != nil {
+		return s.shared.WithORM(ctx, operation)
+	}
+	return operation(s.orm.WithContext(ctx))
 }
 
 func validateKey(key string) error {
@@ -241,7 +266,7 @@ func NewSQLite(path string) (*SQLite, error) {
 		_ = sqlDB.Close()
 		return nil, err
 	}
-	s := &SQLite{orm: orm, key: key}
+	s := &SQLite{Runtime: &Runtime{orm: orm, key: key}}
 	if err = orm.Transaction(s.encryptRuntime); err != nil {
 		_ = sqlDB.Close()
 		return nil, err

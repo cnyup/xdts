@@ -6,6 +6,7 @@ import { formatDate } from '../format'
 import { useHistoryQuery } from '../history'
 import { text } from '../i18n'
 import type { AlarmEvent } from '../model'
+import { canWrite } from '../model'
 import { referenceLabel } from '../schema'
 import { useConsole } from '../store'
 import { useTimeRange } from '../timeRange'
@@ -13,8 +14,9 @@ import { currentAlarms } from '../operations'
 import { FilterSelect, ResetFilters } from './Filters'
 import { HistoryTable, PagedTable } from './Telemetry'
 import { TimeRangeFields } from './TimeRangeFields'
-import { Badge } from './UI'
+import { Badge, Empty } from './UI'
 import type { TableColumn } from './UI'
+import '../styles/task-actions.css'
 
 // 状态筛选的取值就是历史查询的 status 参数：服务端按 recovered 标志匹配，"true" 是已恢复，"false" 是告警中。
 const statusOptions = [
@@ -36,15 +38,18 @@ export function AlarmsPage() {
   const navigate = useConsole((state) => state.navigate)
   const snapshot = useConsole((state) => state.snapshot)
   const arrival = useConsole((state) => state.filter)
-  const [pipeline, setPipeline] = useState('')
+  const [pipeline, setPipeline] = useState(arrival === 'ALARMING' || arrival === 'RECOVERED' ? '' : arrival)
   const view = useConsole((s) => s.view)
   const user = useConsole((s) => s.user)
   const current = view === 'current' || (view !== 'history' && arrival !== 'RECOVERED')
   const logs = !!user && accessible('logs', user.role, snapshot.roles)
   const checks = !!user && accessible('consistency_checks', user.role, snapshot.roles)
+  const rules = !!user && accessible('alarm_rules', user.role, snapshot.roles)
+  const canEditRules = canWrite(user, 'alarm_rules', snapshot.roles)
   const [status, setStatus] = useState(arrival === 'RECOVERED' ? 'true' : '')
   const timeRange = useTimeRange()
-  const active = currentAlarms(snapshot)
+  const active = currentAlarms(snapshot).filter((item) => !pipeline || item.pipeline_id === pipeline)
+  const canSeeRules = rules && !snapshot.alarm_rules.length
   const history = useHistoryQuery<AlarmEvent>(
     'alarms',
     !current,
@@ -54,14 +59,24 @@ export function AlarmsPage() {
   )
   const monitors = new Map(snapshot.alarm_rules.map((rule) => [rule.id, rule.monitor_name]))
   const columns: TableColumn<AlarmEvent>[] = [
-    { title: text.at, render: (event) => <span className="mono subtle nowrap">{formatDate(event.at)}</span> },
-    { title: text.pipeline, render: (event) => referenceLabel(snapshot, 'pipelines', event.pipeline_id) },
-    { title: text.rule, render: (event) => referenceLabel(snapshot, 'alarm_rules', event.rule_id) },
+    {
+      title: '发生的问题',
+      render: (event) => (
+        <div className="entity-name">
+          <strong>{referenceLabel(snapshot, 'alarm_rules', event.rule_id)}</strong>
+          <span>{referenceLabel(snapshot, 'pipelines', event.pipeline_id)}</span>
+        </div>
+      ),
+    },
     { title: text.status, render: (event) => <Badge value={event.recovered === true ? 'RECOVERED' : 'ALARMING'} /> },
     {
-      title: text.value,
-      render: (event) => <span className="nowrap">{observedValue(event, monitors.get(event.rule_id))}</span>,
+      title: '最近上报',
+      render: (event) => <div className="entity-name">
+        <span className="mono">{formatDate(event.at)}</span>
+        <span>{observedValue(event, monitors.get(event.rule_id))}</span>
+      </div>,
     },
+    { title: '说明', render: (event) => <span className="wrap">{event.message || '—'}</span> },
     {
       title: text.actions,
       render: (event) =>
@@ -70,7 +85,7 @@ export function AlarmsPage() {
             className="text-link small"
             onClick={() => navigate('consistency_checks', event.pipeline_id, 'results')}
           >
-            {text.consistency_checks}
+            查看差异
           </button>
         ) : logs ? (
           <button className="text-link small" onClick={() => navigate('logs', event.pipeline_id)}>
@@ -80,10 +95,9 @@ export function AlarmsPage() {
           '—'
         ),
     },
-    { title: text.message, render: (event) => <span className="wrap">{event.message || '—'}</span> },
   ]
   return (
-    <section className="panel">
+    <section className="panel task-panel">
       <PageTabs
         page="alarms"
         label="告警视图"
@@ -109,6 +123,14 @@ export function AlarmsPage() {
               setStatus('')
             }}
           />
+          {current && rules && (
+            <>
+              <span className="toolbar-space" />
+              <button className="button secondary small" onClick={() => navigate('alarm_rules', pipeline)}>
+                {canEditRules ? '管理告警规则' : '查看告警规则'}
+              </button>
+            </>
+          )}
           {!current && (
             <>
               <span className="toolbar-space" />
@@ -117,12 +139,18 @@ export function AlarmsPage() {
           )}
         </div>
         {current ? (
-          <PagedTable
+          active.length ? <PagedTable
             columns={columns}
-            rows={active.filter((item) => !pipeline || item.pipeline_id === pipeline)}
+            rows={active}
             resetKey={pipeline}
             rowKey={(event) => event.id}
-          />
+          /> : <div className="task-empty">
+            <Empty
+              message={canSeeRules ? '暂无告警规则' : '没有未恢复的告警'}
+              description={canSeeRules ? '为管道设置触发条件后，告警会出现在这里。' : '可以在告警历史中查看此前发生的问题。'}
+            />
+            <button className="button secondary" onClick={() => navigate('alarms', arrival, 'history')}>查看告警历史</button>
+          </div>
         ) : (
           <HistoryTable columns={columns} history={history} rowKey={(event) => event.id} />
         )}

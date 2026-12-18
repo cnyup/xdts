@@ -3,9 +3,11 @@ import type { FormEvent } from 'react'
 import { text } from '../i18n'
 import { holdsPipeline, keyActions, canWrite, commandFeature } from '../model'
 import type { Command, CommandAction, FullSyncCompletion, Node } from '../model'
+import { accessible } from '../navigation'
 import { referenceLabel } from '../schema'
 import { useConsole } from '../store'
-import { Modal } from './UI'
+import { Badge, Modal } from './UI'
+import { activeCommand } from '../operations'
 import { useKeyMetadata, inspectPipeline } from '../inspection'
 import { errorMessage } from '../api'
 import { KeyFields } from './KeyFields'
@@ -43,6 +45,8 @@ export function CommandEditor({
   const [pipeline, setPipeline] = useState(initialPipeline)
   const [fullSyncCompletion, setFullSyncCompletion] = useState<FullSyncCompletion>('KEEP_PAUSED')
   const [source, setSource] = useState(initialSource)
+  const scoped = !!(initialPipeline || initialSource)
+  const [positionMode, setPositionMode] = useState<'latest' | 'gtid' | 'binlog'>('latest')
   const [file, setFile] = useState('')
   const [offset, setOffset] = useState('4')
   const [gtid, setGTID] = useState('')
@@ -51,10 +55,15 @@ export function CommandEditor({
   useEffect(() => () => reading.current?.abort(), [])
   const [keyLines, setKeyLines] = useState('')
   const [error, setError] = useState('')
+  const [testCommandID, setTestCommandID] = useState('')
   const user = useConsole((state) => state.user)
   const snapshot = useConsole((state) => state.snapshot)
   const busy = useConsole((state) => state.busy)
   const command = useConsole((state) => state.command)
+  const navigate = useConsole((state) => state.navigate)
+  const canReadCommands = !!user && accessible('commands', user.role, snapshot.roles)
+  const testResult = snapshot.commands.find((item) => item.id === testCommandID)
+  const testPending = canReadCommands && !!testCommandID && (!testResult || activeCommand(testResult))
   const sourceAction = action === 'test-source' || action.startsWith('list-')
   const ownedSources = snapshot.sources.filter((item) => item.node_id === node.id)
   const fullSyncAction = action === 'full-sync'
@@ -73,19 +82,24 @@ export function CommandEditor({
   const namespace = keyAction ? lookup.schema : manualSchema
   const table = keyAction ? lookup.table : manualTable
   const loadingPosition = readState === 'loading'
-  function resetInputs() {
+  function clearPosition() {
     reading.current?.abort()
     setReadState('idle')
     setFile('')
     setOffset('4')
     setGTID('')
+    setError('')
+  }
+  function resetInputs() {
+    clearPosition()
+    setPositionMode('latest')
+    setTestCommandID('')
     setKeyLines('')
     setFullSyncCompletion('KEEP_PAUSED')
     lookup.select({ schema: '', table: '' })
-    setError('')
   }
   async function readPosition() {
-    reading.current?.abort()
+    clearPosition()
     const controller = new AbortController()
     reading.current = controller
     setReadState('loading')
@@ -155,6 +169,7 @@ export function CommandEditor({
       (item.action === 'restart' && !item.pipeline_id && pipelineNodes.includes(item.node_id)),
   )
   function blockReason() {
+    if (!canWrite(user, commandFeature(action), snapshot.roles)) return '当前账号没有执行此操作的权限。'
     if (stale && (keyAction || deletePositionAction || action === 'reset-position'))
       return '管道配置已更新，请关闭后重新打开，核对执行范围。'
     if (sourceAction) {
@@ -194,7 +209,9 @@ export function CommandEditor({
     fullSyncAction ||
     keyAction
   const waiting =
-    loadingPosition || (keyAction && (!lookup.target || !lookup.columns.length || !!lookup.error || !!lookup.loading))
+    loadingPosition || testPending ||
+    (action === 'reset-position' && positionMode === 'latest' && readState !== 'read') ||
+    (keyAction && (!lookup.target || !lookup.columns.length || !!lookup.error || !!lookup.loading))
   const options: { value: CommandAction; label: string }[] = [
     { value: 'test-source', label: text.testSource },
     { value: 'full-sync', label: text.fullSync },
@@ -208,6 +225,10 @@ export function CommandEditor({
     { value: 'list-tables', label: text.tables },
     { value: 'list-columns', label: text.columnList },
   ]
+  const actionLabel = options.find((option) => option.value === action)?.label
+  const scopeName = sourceAction
+    ? referenceLabel(snapshot, 'sources', source)
+    : referenceLabel(snapshot, 'pipelines', pipeline)
   async function submit(event: FormEvent) {
     event.preventDefault()
     if (waiting || busy) return
@@ -275,8 +296,9 @@ export function CommandEditor({
       setReviewing(true)
       return
     }
-    if (
-      await command(node.id, {
+    const commandID = await command(
+      node.id,
+      {
         action,
         pipeline_id: sourceAction ? '' : pipeline,
         source_id: sourceAction ? source : '',
@@ -294,16 +316,18 @@ export function CommandEditor({
         ...(action === 'reset-position'
           ? { position: { file: file.trim(), offset: file.trim() ? numericOffset : 0, gtid: gtid.trim() } }
           : {}),
-      })
+      },
+      action === 'test-source',
     )
-      onClose()
-    else setError(useConsole.getState().error)
+    if (!commandID) setError(useConsole.getState().error)
+    else if (action === 'test-source') setTestCommandID(commandID)
+    else onClose()
   }
   if (reviewing)
     return (
       <Modal
         key="review"
-        title={'确认' + options.find((o) => o.value === action)?.label}
+        title={'确认' + actionLabel}
         description="提交后立即下发命令，请核对执行范围。"
         onClose={() => {
           setReviewing(false)
@@ -399,8 +423,12 @@ export function CommandEditor({
             >
               返回修改
             </button>
-            <button className="button destructive" type="submit" disabled={busy || !!blockedReason || waiting}>
-              {busy ? text.saving : '确认执行'}
+            <button
+              className={`button ${['delete-position', 'delete-keys', 'reset-position', 'cancel-full-sync'].includes(action) ? 'destructive' : 'primary'}`}
+              type="submit"
+              disabled={busy || !!blockedReason || waiting}
+            >
+              {busy ? text.saving : '确认' + actionLabel}
             </button>
           </div>
         </form>
@@ -408,15 +436,15 @@ export function CommandEditor({
     )
   return (
     <Modal
-      title={`${text.execute} · ${node.name}`}
-      description={text.commandHint}
+      title={scoped ? actionLabel ?? text.execute : `${text.execute} · ${node.name}`}
+      description={scoped ? scopeName : text.commandHint}
       onClose={onClose}
       busy={busy}
       persistent
     >
       <form onSubmit={(event) => void submit(event)}>
         <div className="dialog-body form-grid">
-          <div className="form-field full-width">
+          {!scoped && <div className="form-field full-width">
             <label htmlFor="command-action">{text.commandAction}</label>
             <select
               id="command-action"
@@ -435,8 +463,8 @@ export function CommandEditor({
                   </option>
                 ))}
             </select>
-          </div>
-          {sourceAction ? (
+          </div>}
+          {!scoped && (sourceAction ? (
             <div className="form-field full-width">
               <label htmlFor="command-source">{text.source}</label>
               <select
@@ -444,7 +472,7 @@ export function CommandEditor({
                 value={source}
                 required
                 disabled={busy}
-                onChange={(event) => setSource(event.target.value)}
+                onChange={(event) => { setSource(event.target.value); setTestCommandID(''); setError('') }}
               >
                 <option value="">—</option>
                 {ownedSources.map((item) => (
@@ -483,6 +511,26 @@ export function CommandEditor({
                   ))}
               </select>
             </div>
+          ))}
+          {scoped && selectedPipeline && (
+            <div className="callout full-width wrap">
+              {referenceLabel(snapshot, 'sources', selectedPipeline.source_id ?? '')} → {referenceLabel(snapshot, 'sources', selectedPipeline.target_id ?? '')}
+            </div>
+          )}
+          {action === 'test-source' && testCommandID && (
+            <div className="callout full-width wrap" aria-live="polite">
+              {!canReadCommands ? '测试已提交。查看结果需要命令记录的读取权限。' : testPending ? '正在等待节点返回连接测试结果。' : testResult && (
+                <>
+                  <Badge value={testResult.status} />
+                  <p>{testResult.message || (testResult.status === 'SUCCEEDED' ? '已连接到 MySQL。' : '连接测试未成功。')}</p>
+                </>
+              )}
+              {canReadCommands && (
+                <button className="text-link small" type="button" onClick={() => { onClose(); navigate('commands', node.id) }}>
+                  {text.viewCommands}
+                </button>
+              )}
+            </div>
           )}
           {(action === 'list-tables' || action === 'list-columns') && (
             <div className="form-field">
@@ -520,7 +568,7 @@ export function CommandEditor({
           )}
           {fullSyncAction && (
             <>
-              {(boundedFullSync || fullSyncCompletion === 'START_INCREMENTAL') && (
+              {((boundedFullSync && !autoStartReason) || fullSyncCompletion === 'START_INCREMENTAL') && (
                 <div className="form-field full-width">
                   <label htmlFor="command-full-sync-completion">{text.fullSyncCompletion}</label>
                   <select
@@ -541,81 +589,72 @@ export function CommandEditor({
                   {autoStartReason && <small id="command-full-sync-completion-hint">{autoStartReason}</small>}
                 </div>
               )}
-              <p className="callout full-width">{fullSyncHint}</p>
+              <p className="callout full-width">
+                请先在目标库建好映射表。全量会写入源端现有数据，目标库中额外的行会保留。
+                {(!(boundedFullSync && !autoStartReason) && fullSyncCompletion !== 'START_INCREMENTAL') && ' 全量结束后可手动启动增量同步。'}
+              </p>
             </>
           )}
           {action === 'reset-position' && (
             <>
-              <div className="lookup-heading full-width">
-                <strong>指定增量起点</strong>
-                <button
-                  type="button"
-                  className="text-link small"
-                  onClick={() => void readPosition()}
-                  disabled={busy || !pipeline || loadingPosition || stale}
-                >
-                  <Database size={14} />
-                  {loadingPosition ? '正在读取…' : '读取源库最新位点'}
-                </button>
-              </div>
-              <p className="callout full-width" role="status">
-                {readState === 'read' ? '已回填源库位点，尚未生效。确认后将固定使用本次读取的值。' : text.positionHint}
-              </p>
-              <div className="form-field">
-                <label htmlFor="command-file">{text.binlogFile}</label>
-                <input
-                  id="command-file"
-                  value={file}
-                  disabled={busy || loadingPosition}
-                  onChange={(event) => {
-                    setError('')
-                    setReadState('idle')
-                    setFile(event.target.value)
-                    setGTID('')
-                  }}
-                />
-              </div>
-              <div className="form-field">
-                <label htmlFor="command-offset">{text.binlogOffset}</label>
-                <input
-                  id="command-offset"
-                  type="number"
-                  min={4}
-                  max={4294967295}
-                  value={offset}
-                  disabled={busy || loadingPosition}
-                  onChange={(event) => {
-                    setError('')
-                    setReadState('idle')
-                    setOffset(event.target.value)
-                    setGTID('')
-                  }}
-                />
-              </div>
               <div className="form-field full-width">
-                <label htmlFor="command-gtid">{text.gtid}</label>
-                <textarea
-                  rows={3}
-                  className="mono"
-                  id="command-gtid"
-                  value={gtid}
-                  disabled={busy || loadingPosition}
-                  onChange={(event) => {
-                    setError('')
-                    setReadState('idle')
-                    setGTID(event.target.value)
-                    if (event.target.value.trim()) {
-                      setFile('')
-                      setOffset('4')
-                    }
-                  }}
-                />
-                <small>手动修改 GTID 或文件位点时会清空另一种输入。源库同时返回两者时，优先使用 GTID。</small>
+                <label htmlFor="command-position-mode">新的增量起点</label>
+                <select id="command-position-mode" value={positionMode} disabled={busy || loadingPosition} onChange={(event) => {
+                  clearPosition()
+                  setPositionMode(event.target.value as typeof positionMode)
+                }}>
+                  <option value="latest">源库当前位点</option>
+                  <option value="gtid">手动填写 GTID</option>
+                  <option value="binlog">手动填写 Binlog 文件和偏移量</option>
+                </select>
               </div>
+              {positionMode === 'latest' && (
+                <div className="callout full-width">
+                  <p aria-live="polite">{readState === 'read'
+                    ? (gtid ? '已读取 GTID。可在确认页核对完整位点。' : '已读取位点 ' + file + ':' + offset + '。')
+                    : '先读取当前位点，再确认从这个位置恢复。'}</p>
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    onClick={() => void readPosition()}
+                    disabled={busy || !pipeline || loadingPosition || !!blockedReason}
+                  >
+                    <Database size={14} />
+                    {loadingPosition ? '正在读取…' : readState === 'read' ? '重新读取' : '读取源库最新位点'}
+                  </button>
+                </div>
+              )}
+              {positionMode === 'binlog' && (
+                <>
+                  <div className="form-field">
+                    <label htmlFor="command-file">{text.binlogFile}</label>
+                    <input id="command-file" required value={file} disabled={busy} onChange={(event) => {
+                      setError('')
+                      setFile(event.target.value)
+                    }} />
+                  </div>
+                  <div className="form-field">
+                    <label htmlFor="command-offset">{text.binlogOffset}</label>
+                    <input id="command-offset" required type="number" min={4} max={4294967295} value={offset} disabled={busy} onChange={(event) => {
+                      setError('')
+                      setOffset(event.target.value)
+                    }} />
+                  </div>
+                </>
+              )}
+              {positionMode === 'gtid' && (
+                <div className="form-field full-width">
+                  <label htmlFor="command-gtid">{text.gtid}</label>
+                  <textarea rows={3} className="mono" id="command-gtid" required value={gtid} disabled={busy} onChange={(event) => {
+                    setError('')
+                    setGTID(event.target.value)
+                  }} />
+                </div>
+              )}
             </>
           )}
           {deletePositionAction && <p className="callout full-width">{text.deletePositionHint}</p>}
-          {risky && !blockedReason && (
+          {risky && !blockedReason && !scoped && (
             <p className="callout full-width" role="note">
               <strong>{text.commandSummary}</strong>：{options.find((option) => option.value === action)?.label} ·{' '}
               {node.name}
@@ -634,7 +673,9 @@ export function CommandEditor({
             {text.cancel}
           </button>
           <button className="button primary" type="submit" disabled={busy || !!blockedReason || waiting}>
-            {busy ? text.saving : risky ? '下一步' : text.execute}
+            {busy ? text.saving
+              : risky ? '核对' + actionLabel
+                : action === 'test-source' ? (testPending ? '测试中…' : testCommandID ? '重新测试' : '测试连接') : text.execute}
           </button>
         </div>
       </form>

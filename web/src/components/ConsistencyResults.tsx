@@ -6,8 +6,9 @@ import { canWrite } from '../model'
 import { referenceLabel } from '../schema'
 import { useConsole } from '../store'
 import { PagedTable } from './Telemetry'
-import { Badge, Modal } from './UI'
+import { Badge, Empty, Modal, TableValue } from './UI'
 import type { TableColumn } from './UI'
+import '../styles/task-actions.css'
 
 function counts(values?: ConsistencyCounts) {
   if (!values) return '—'
@@ -73,42 +74,54 @@ function RepairDialog({ row, onClose }: { row: ProblemRow; onClose: () => void }
   </Modal>
 }
 
-function ProblemKeys({ problem }: { problem: ConsistencyProblem }) {
+function problemSamples(problem: ConsistencyProblem) {
   const groups = [
     ['仅源端', problem.source_only_keys],
     ['仅目标端', problem.target_only_keys],
     ['内容不同', problem.changed_keys],
   ] as const
-  if (!groups.some(([, keys]) => keys?.length)) return null
-  return <details><summary>差异样本</summary>{groups.map(([label, keys]) => keys?.length
-    ? <p className="mono wrap" key={label}>{label} · {keys.map(key => JSON.stringify(key.values)).join('、')}</p>
-    : null)}</details>
+  return groups.flatMap(([label, keys]) => keys?.length
+    ? [label + '\n' + keys.map(key => JSON.stringify(key.values)).join('\n')]
+    : []).join('\n\n')
 }
 
 export function ConsistencyResults({ ids, resetKey }: { ids: Set<string>; resetKey: string }) {
   const snapshot = useConsole(store => store.snapshot)
   const writable = useConsole(store => canWrite(store.user,'consistency_checks',store.snapshot.roles))
   const busy = useConsole(store => store.busy)
+  const filter = useConsole(store => store.filter)
+  const navigate = useConsole(store => store.navigate)
   const [repairing, setRepairing] = useState<ProblemRow>()
-  const problems = snapshot.consistency_states.filter(state => ids.has(state.id))
-    .flatMap(state => (state.problems ?? []).map(problem => ({ state, problem })))
+  const states = snapshot.consistency_states.filter(state => ids.has(state.id))
+  const canRepair = ({ state, problem }: ProblemRow) => problem.status === 'DIFFERENT' && problem.repairable === true && !state.cycle
+  const problems = states.flatMap(state => (state.problems ?? []).map(problem => ({ state, problem })))
+    .sort((a, b) => Number(canRepair(b)) - Number(canRepair(a)))
+  const repairable = problems.filter(canRepair).length
   const results = snapshot.consistency_results.filter(result => ids.has(result.check_id))
   const label = (id: string) => referenceLabel(snapshot, 'consistency_checks', id)
   const problemColumns: TableColumn<ProblemRow>[] = [
-    { title: text.consistency_checks, render: ({ state }) => label(state.id) },
-    { title: '目标表', render: ({ problem }) => <span className="mono">{tableName(problem)}</span> },
+    { title: '目标表', render: ({ state, problem }) => <div className="entity-name">
+      <strong className="mono wrap">{tableName(problem)}</strong>
+      <span>{label(state.id)}</span>
+    </div> },
     { title: text.status, render: ({ problem }) => <Badge value={problem.status} /> },
-    { title: '仅源端 / 仅目标端 / 内容不同', render: ({ problem }) => <>
-      {problem.partial && '至少 '}{[problem.source_only, problem.target_only, problem.changed].map(n => formatNumber(n ?? 0)).join(' / ')}
-      <ProblemKeys problem={problem} />
-    </> },
+    { title: '差异行', render: ({ problem }) => {
+      const samples = problemSamples(problem)
+      const amounts: [string, number | undefined][] = [['仅源端', problem.source_only], ['仅目标端', problem.target_only], ['内容不同', problem.changed]]
+      const summary = amounts.filter(([, count]) => !!count)
+      return <div className="entity-name">
+        <span>{summary.length ? (problem.partial ? '至少 ' : '') + summary.map(([name, count]) => name + ' ' + formatNumber(count ?? 0)).join(' · ') : '—'}</span>
+        {samples && <TableValue title="差异样本" description={tableName(problem)} value={samples} />}
+      </div>
+    } },
     { title: '首次发现', render: ({ problem }) => formatDate(problem.first_seen_at ?? '') },
     { title: text.errorReason, render: ({ problem }) => <span className="wrap">{[problem.reason, problem.repair_reason, problem.more_differences && '仍有差异待处理'].filter(Boolean).join(' · ') || '—'}</span> },
   ]
   if (writable) problemColumns.push({
     title: text.actions,
-    render: row => row.problem.status === 'DIFFERENT' && row.problem.repairable
-      ? <button className="text-link small" disabled={busy || !!row.state.cycle} onClick={() => setRepairing(row)}>{text.repair}</button> : '—',
+    render: row => canRepair(row)
+      ? <button className="button secondary small" disabled={busy} onClick={() => setRepairing(row)}>修复目标表</button>
+      : row.state.cycle ? <span className="muted">等待检查完成</span> : '—',
   })
   const resultColumns: TableColumn<ConsistencyResult>[] = [
     { title: text.completeAt, render: result => formatDate(result.finished_at) },
@@ -119,17 +132,27 @@ export function ConsistencyResults({ ids, resetKey }: { ids: Set<string>; resetK
     { title: '检查结果', render: result => <div className="wrap">
       {counts(result.counts)}
       {result.kind === 'REPAIR' && <p>发出 {result.repair_commands ?? 0} 条命令，涉及 {result.repair_keys ?? 0} 个主键</p>}
-      {!!result.samples?.length && <details><summary>差异样本</summary>{result.samples.map((sample, index) =>
-        <p key={index} className="mono">{sample.schema}.{sample.table} · {text.differenceKinds[sample.kind]} · {JSON.stringify(sample.key?.values)}</p>)}</details>}
+      {!!result.samples?.length && <TableValue title="差异样本" description={label(result.check_id)}
+        value={result.samples.map(sample => `${sample.schema}.${sample.table} · ${text.differenceKinds[sample.kind] ?? sample.kind} · ${JSON.stringify(sample.key?.values ?? [])}`).join('\n')} />}
     </div> },
     { title: text.message, render: result => <span className="wrap">{result.message || '—'}</span> },
   ]
   return <>
-    <section className="panel"><div className="panel-heading"><h2>{text.checkProblems}</h2><span className="muted">差异经复查确认后才可修复</span></div>
-      <PagedTable columns={problemColumns} rows={problems} rowKey={({ state, problem }) => `${state.id}/${tableName(problem)}`} resetKey={resetKey} />
+    <section className="panel task-panel">
+      <div className="panel-heading">
+        <h2>{text.checkProblems}</h2>
+        {writable && repairable > 0 && <span className="muted">{repairable} 项差异可修复</span>}
+      </div>
+      {problems.length ? <PagedTable columns={problemColumns} rows={problems} rowKey={({ state, problem }) => `${state.id}/${tableName(problem)}`} resetKey={resetKey} />
+        : <div className="task-empty">
+          <Empty message={!ids.size ? '当前范围没有检查配置' : states.some(state => state.cycle) ? '检查进行中' : '暂无差异与异常'}
+            description={results.length ? '检查覆盖范围和发现的差异可在执行记录中核对。' : '打开检查配置，执行一次检查即可查看差异。'} />
+          <button className="button secondary" onClick={() => navigate('consistency_checks', filter, 'config')}>返回检查配置</button>
+        </div>}
     </section>
     <section className="panel"><div className="panel-heading"><h2>{text.checkResults}</h2></div>
-      <PagedTable columns={resultColumns} rows={results} rowKey={result => result.id} resetKey={resetKey} />
+      {results.length ? <PagedTable columns={resultColumns} rows={results} rowKey={result => result.id} resetKey={resetKey} />
+        : <Empty message="暂无执行记录" description="检查结束后会在这里显示结果。" />}
     </section>
     {writable && repairing && <RepairDialog row={repairing} onClose={() => setRepairing(undefined)} />}
   </>

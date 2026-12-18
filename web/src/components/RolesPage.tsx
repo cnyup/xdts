@@ -8,25 +8,15 @@ import { CancelEdit, Modal, Badge } from './UI'
 import type { TableColumn } from './UI'
 import { FilterSelect, ResetFilters, SearchField } from './Filters'
 import { PagedTable } from './Telemetry'
+import '../styles/task-actions.css'
 
-const features: Page[] = [
-  'channels',
-  'pipelines',
-  'mappings',
-  'fullsync',
-  'consistency_checks',
-  'sources',
-  'nodes',
-  'scripts',
-  'metrics',
-  'positions',
-  'logs',
-  'commands',
-  'alarms',
-  'alarm_rules',
-  'notification_receivers',
-  'audit',
+const featureGroups: { label: string; pages: Page[] }[] = [
+  { label: '同步配置', pages: ['pipelines', 'channels', 'mappings', 'sources', 'nodes', 'scripts'] },
+  { label: '同步操作', pages: ['fullsync', 'consistency_checks', 'commands', 'positions'] },
+  { label: '监控与排障', pages: ['alarms', 'logs', 'metrics'] },
+  { label: '告警设置与审计', pages: ['alarm_rules', 'notification_receivers', 'audit'] },
 ]
+const features = featureGroups.flatMap((group) => group.pages)
 const readOnly = new Set<Page>(['nodes', 'metrics', 'logs', 'alarms', 'audit'])
 const builtin = [
   ['ADMIN', '管理全部资源、设备凭据、用户和角色'],
@@ -67,15 +57,19 @@ function RoleEditor({
   const { snapshot, busy, saveRole } = useConsole()
   const assigned = snapshot.users.filter((u) => u.role === role.id)
   const grants = draft.permissions
-  function change(key: Page, value: Access | '') {
-    const permissions = { ...grants }
-    if (value) permissions[key] = value
-    else delete permissions[key]
-    if (permissions.fullsync) {
-      permissions.pipelines ??= 'read'
-      permissions.commands ??= 'read'
-    }
-    setDraft({ ...draft, permissions })
+  function change(pages: Page[], value: Access | '') {
+    setDraft((current) => {
+      const permissions = { ...current.permissions }
+      for (const page of pages) {
+        if (value) permissions[page] = value
+        else delete permissions[page]
+      }
+      if (permissions.fullsync) {
+        permissions.pipelines ??= 'read'
+        permissions.commands ??= 'read'
+      }
+      return { ...current, permissions }
+    })
   }
   async function submit() {
     if (!review) {
@@ -160,30 +154,51 @@ function RoleEditor({
                   ? '管理员可管理用户、角色、设备注册与 P2P 网络。'
                   : '用户、角色、P2P 网络及设备注册仅向管理员开放。全量同步需要同时读取管道和命令记录。'}
               </p>
-              <div className="grant-grid">
-                {features.map((key) => (
-                  <div key={key}>
-                    <span>{pageTitle(key)}</span>
-                    <div className="segments" role="group" aria-label={pageTitle(key)}>
-                      {(['', 'read', 'write'] as const).map((value) => (
+              {featureGroups.map(({ label, pages }) => {
+                const writeCount = pages.filter((page) => grants[page] === 'write').length
+                const readCount = pages.filter((page) => grants[page] === 'read').length
+                return (
+                  <details key={label} className="config-fold">
+                    <summary>{label} <span className="role-grant-count">{writeCount + readCount ? `读写 ${writeCount} · 只读 ${readCount}` : '未授权'}</span></summary>
+                    <div className="role-grant-group">
+                      {!locked && (
                         <button
-                          key={value}
                           type="button"
-                          aria-pressed={(grants[key] ?? '') === value}
-                          disabled={
-                            locked ||
-                            (value === 'write' && readOnly.has(key)) ||
-                            (!value && !!grants.fullsync && (key === 'pipelines' || key === 'commands'))
-                          }
-                          onClick={() => change(key, value)}
+                          className="button secondary small"
+                          disabled={busy || readCount === pages.length}
+                          onClick={() => change(pages, 'read')}
                         >
-                          {value === 'write' ? '读写' : value ? '只读' : '无'}
+                          将本组全部设为只读
                         </button>
-                      ))}
+                      )}
+                      <div className="grant-grid">
+                        {pages.map((key) => (
+                          <div key={key}>
+                            <span>{pageTitle(key)}</span>
+                            <div className="segments" role="group" aria-label={pageTitle(key)}>
+                              {(['', 'read', 'write'] as const).map((value) => (
+                                <button
+                                  key={value}
+                                  type="button"
+                                  aria-pressed={(grants[key] ?? '') === value}
+                                  disabled={
+                                    busy || locked ||
+                                    (value === 'write' && readOnly.has(key)) ||
+                                    (!value && !!grants.fullsync && (key === 'pipelines' || key === 'commands'))
+                                  }
+                                  onClick={() => change([key], value)}
+                                >
+                                  {value === 'write' ? '读写' : value ? '只读' : '无'}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
                     </div>
-                  </div>
-                ))}
-              </div>
+                  </details>
+                )
+              })}
             </>
           )}
           {error && (

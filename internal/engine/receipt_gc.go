@@ -98,7 +98,8 @@ func (e *Engine) CollectAtomicReceipts(ctx context.Context, checkpoint *runtimev
 		}
 		confirmed += len(page)
 	}
-	return confirmed == atomicReceiptGCPageSize, failures
+	more, err = e.collectCatchupReceipts(ctx, checkpoint, targets)
+	return confirmed == atomicReceiptGCPageSize || more, errors.Join(failures, err)
 }
 
 // atomicReceiptPage loads a bounded set of keys and releases the local lock

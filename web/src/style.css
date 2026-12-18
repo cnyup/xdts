@@ -168,6 +168,7 @@ tbody tr:hover td { background: var(--surface-subtle); }
 .dialog-heading p { color: var(--subtle); font-size: 12px; margin-top: 6px; line-height: 1.7; }
 .dialog-content form { overflow: hidden; display: flex; flex-direction: column; }
 .dialog-body { padding: 22px 25px; overflow-y: auto; max-height: calc(92dvh - 150px); }
+.table-value { margin: 0; white-space: pre-wrap; }
 .dialog-footer { padding: 16px 25px; display: flex; gap: 10px; justify-content: flex-end; border-top: 1px solid var(--line); background: var(--surface-subtle); flex-shrink: 0; }
 .entity-id { color: var(--subtle); font-size: 12px; margin-bottom: 16px; }
 .entity-details { margin: 0; }.entity-details > div { display: grid; grid-template-columns: 160px 1fr; gap: 15px; padding: 13px 0; border-bottom: 1px solid var(--line-soft); }.entity-details dt { font-size: 12px; color: var(--subtle); }.entity-details dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; color: var(--text-secondary); }
@@ -250,12 +251,6 @@ legend { padding: 0 0 13px; width: 100%; color: var(--muted); font-size: 13px; f
 .mapping-configuration-summary > span { font-size: 12px; color: var(--muted); }
 .mapping-usage { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 14px; margin-bottom: 20px; background: var(--surface-subtle); border-radius: 7px; font-size: 12px; color: var(--muted); }
 .mapping-usage strong { padding: 4px 8px; border: 1px solid var(--line); border-radius: 4px; color: var(--text-secondary); font-weight: 500; overflow-wrap: anywhere; }
-.pipeline-mapping-preview { margin-top: 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-subtle); }
-.pipeline-mapping-preview summary { padding: 11px 13px; cursor: pointer; font-size: 12px; color: var(--text-secondary); }
-.pipeline-mapping-preview ul { list-style: none; display: grid; gap: 10px; padding: 0 13px 13px; margin: 0; }
-.pipeline-mapping-preview li { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; color: var(--text-secondary); }
-.pipeline-mapping-preview code { min-width: 0; overflow-wrap: anywhere; }
-.pipeline-mapping-preview svg { flex-shrink: 0; }
 .mapping-draft-list { display: grid; gap: 20px; }
 .mapping-draft-list > section { min-width: 0; }
 .mapping-draft-card { padding: 16px; border: 1px solid var(--line); border-radius: 8px; }

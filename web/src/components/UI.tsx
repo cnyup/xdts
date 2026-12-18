@@ -1,7 +1,7 @@
 import * as Dialog from '@radix-ui/react-dialog'
 import { ChevronLeft, ChevronRight, X, Inbox } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import type { PropsWithChildren, ReactNode } from 'react'
+import type { PropsWithChildren, ReactNode, RefObject } from 'react'
 import { text } from '../i18n'
 
 export function Badge({ value = 'WAITING' }: { value: string }) {
@@ -46,6 +46,7 @@ export function Modal({
   persistent = false,
   dirty = false,
   busy = false,
+  returnFocus,
 }: PropsWithChildren<{
   title: string
   description?: string
@@ -56,6 +57,7 @@ export function Modal({
   persistent?: boolean
   dirty?: boolean
   busy?: boolean
+  returnFocus?: RefObject<HTMLElement | null>
 }>) {
   const [discard, setDiscard] = useState(false)
   const content = useRef<HTMLDivElement>(null)
@@ -83,6 +85,10 @@ export function Modal({
           ref={content}
           className={`dialog-content ${drawer ? 'dialog-drawer' : ''} ${wide ? 'dialog-wide' : ''} ${className}`}
           onInteractOutside={persistent ? (event) => event.preventDefault() : undefined}
+          onCloseAutoFocus={returnFocus && ((event) => {
+            event.preventDefault()
+            returnFocus.current?.focus({ preventScroll: true })
+          })}
         >
           <div className="dialog-heading">
             <div>
@@ -110,6 +116,42 @@ export function Modal({
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
+  )
+}
+
+export function TableValue({
+  title,
+  description,
+  value,
+  preview,
+}: {
+  title: string
+  description: string
+  value: string
+  preview?: string
+}) {
+  const [selected, setSelected] = useState('')
+  const trigger = useRef<HTMLButtonElement>(null)
+  return (
+    <>
+      <button
+        ref={trigger}
+        type="button"
+        className="text-link small"
+        aria-haspopup="dialog"
+        aria-label={preview ? `查看 ${title} ${preview}` : undefined}
+        onClick={() => setSelected(value)}
+      >
+        {preview ?? `查看 ${title}`}
+      </button>
+      {selected && (
+        <Modal title={title} description={description} onClose={() => setSelected('')} returnFocus={trigger}>
+          <div className="dialog-body" tabIndex={0}>
+            <pre className="table-value mono wrap">{selected}</pre>
+          </div>
+        </Modal>
+      )}
+    </>
   )
 }
 

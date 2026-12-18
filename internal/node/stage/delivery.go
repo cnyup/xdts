@@ -214,6 +214,13 @@ func (e *Executor) process(ctx context.Context, requiredStage string, body []byt
 		case "transform":
 			output, metric, err = processor.TransformBatch(attemptCtx, batch)
 		case "load":
+			if e.callbacks.BeforeLoad != nil {
+				err = e.callbacks.BeforeLoad(attemptCtx, pc)
+				if err != nil {
+					cancelAttempt()
+					return err
+				}
+			}
 			metric, err = processor.LoadBatch(attemptCtx, batch)
 		}
 		cancelAttempt()

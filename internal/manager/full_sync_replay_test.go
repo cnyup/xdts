@@ -218,6 +218,8 @@ func TestSnapshotResumeNegotiatedAtSubmission(t *testing.T) {
 		luaSelect  bool
 		luaLoad    bool
 		mode       string
+		bounded    bool
+		consistent bool
 		want       bool
 	}{
 		{name: "compatible segmented", atomic: true, want: true},
@@ -227,6 +229,10 @@ func TestSnapshotResumeNegotiatedAtSubmission(t *testing.T) {
 		{name: "scripted mapping with legacy source", atomic: true, lua: true, luaLoad: true},
 		{name: "scripted mapping with legacy target", atomic: true, lua: true, luaSelect: true, legacyLoad: true},
 		{name: "strict snapshot", atomic: true, mode: "consistent_snapshot"},
+		{name: "compatible bounded strict snapshot", atomic: true, mode: "consistent_snapshot", bounded: true, consistent: true, want: true},
+		{name: "strict snapshot keeps older Select compatible", atomic: true, mode: "consistent_snapshot", bounded: true},
+		{name: "strict snapshot keeps older Load compatible", atomic: true, mode: "consistent_snapshot", bounded: true, consistent: true, legacyLoad: true},
+		{name: "legacy unbounded strict snapshot", atomic: true, mode: "consistent_snapshot", consistent: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			m := boundedFullSyncManager(t)
@@ -252,13 +258,23 @@ func TestSnapshotResumeNegotiatedAtSubmission(t *testing.T) {
 					continue
 				}
 				node.System = &corev1alpha1.SystemInfo{Capabilities: []string{runtimev1alpha1.CapabilitySnapshotResume}}
+				if test.bounded && node.Id == pipeline.SelectNodes[0] {
+					node.System.Capabilities = append(node.System.Capabilities, runtimev1alpha1.CapabilityBoundedFullSync)
+				}
+				if test.consistent && node.Id == pipeline.SelectNodes[0] {
+					node.System.Capabilities = append(node.System.Capabilities, runtimev1alpha1.CapabilityConsistentSnapshotResume)
+				}
 				if test.luaSelect && node.Id == pipeline.SelectNodes[0] || test.luaLoad && node.Id == pipeline.LoadNodes[0] {
 					node.System.Capabilities = append(node.System.Capabilities, runtimev1alpha1.CapabilitySnapshotResumeLua)
 				}
 			}
+			body := []byte(`{"action":"full-sync","pipeline_id":"pipeline"}`)
+			if test.bounded {
+				body = []byte(`{"action":"full-sync","pipeline_id":"pipeline","full_sync_completion":"KEEP_PAUSED"}`)
+			}
 			response, changed := m.handleCommandRequest(&runtimev1alpha1.Request{
 				Resource: "nodes/commands", Method: http.MethodPost, Id: "src",
-				Body: []byte(`{"action":"full-sync","pipeline_id":"pipeline"}`),
+				Body: body,
 			})
 			if !changed || response.Status != http.StatusAccepted {
 				t.Fatalf("full sync submission failed: %v", response)

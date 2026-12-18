@@ -20,6 +20,7 @@ import (
 	"gorm.io/gorm/logger"
 
 	"xdts.io/mysql/internal/credential"
+	"xdts.io/mysql/internal/store"
 	"xdts.io/mysql/internal/transport"
 )
 
@@ -47,6 +48,14 @@ type inboxReceiptRow struct {
 // TableName maps the row to xdts_p2p_inbox_receipt.
 func (inboxReceiptRow) TableName() string { return "xdts_p2p_inbox_receipt" }
 
+// sharedInboxReceiptRow adds an acceptance timestamp only on a shared MySQL Node.
+type sharedInboxReceiptRow struct {
+	ID         string `gorm:"primaryKey;size:64"`
+	AcceptedAt int64  `gorm:"not null;default:0;index"`
+}
+
+func (sharedInboxReceiptRow) TableName() string { return (inboxReceiptRow{}).TableName() }
+
 type localCursorRow struct {
 	Pipeline string `gorm:"primaryKey;size:128"`
 	Sequence uint64 `gorm:"not null"`
@@ -59,6 +68,7 @@ type inbox struct {
 	key        *credential.Box
 	db         database
 	close      func() error
+	initialize func(context.Context, func(*gorm.DB) error) error
 	payloadDir string
 	filesGate  chan struct{}
 	// quota is what deliveries in flight have reserved.
@@ -116,6 +126,10 @@ func (i *inbox) putReader(ctx context.Context, queue, id string, size int64, exp
 			return errInvalid
 		}
 		row.Body = body
+		if i.key != nil {
+			row.Body = i.key.Seal("inbox/"+queue+"/"+id, body)
+			row.Encrypted = true
+		}
 	} else {
 		file, err := os.CreateTemp(i.payloadDir, ".incoming-*.part")
 		if err != nil {
@@ -271,6 +285,16 @@ func (i *inbox) take(ctx context.Context, queue string, ordered bool, fence stri
 			return i.rejectPayload(ctx, row, reason)
 		}
 		row.Body = body
+	} else if err == nil && claimed && row.Encrypted {
+		body, openErr := i.decryptPayload(row, row.Body)
+		if openErr != nil {
+			_ = i.finish(ctx, row, false)
+			return row, false, openErr
+		}
+		if int64(len(body)) != row.Size || digest(body) != row.Digest {
+			return i.rejectPayload(ctx, row, "payload failed its integrity check")
+		}
+		row.Body = body
 	}
 	return row, claimed, err
 }
@@ -301,10 +325,7 @@ func (i *inbox) loadPayload(row inboxRow) ([]byte, string, error) {
 		return nil, "", err
 	}
 	if row.Encrypted {
-		if i.key == nil {
-			return nil, "", credential.ErrAuthentication
-		}
-		body, err = i.key.Open("inbox/"+row.Queue+"/"+row.ID, body)
+		body, err = i.decryptPayload(row, body)
 		if err != nil {
 			return nil, "", err
 		}
@@ -313,6 +334,13 @@ func (i *inbox) loadPayload(row inboxRow) ([]byte, string, error) {
 		return nil, "payload failed its integrity check", nil
 	}
 	return body, "", nil
+}
+
+func (i *inbox) decryptPayload(row inboxRow, body []byte) ([]byte, error) {
+	if i.key == nil {
+		return nil, credential.ErrAuthentication
+	}
+	return i.key.Open("inbox/"+row.Queue+"/"+row.ID, body)
 }
 
 // rejectPayload discards a claimed row whose payload can never be read back. The row
@@ -376,10 +404,7 @@ func (i *inbox) conclude(ctx context.Context, row inboxRow, outcome rowOutcome) 
 		if outcome == rowDiscarded {
 			return nil
 		}
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&inboxReceiptRow{ID: row.ID}).Error; err != nil {
-			return err
-		}
-		return i.sweepInboxReceipts(tx)
+		return i.recordReceipt(tx, row.ID)
 	})
 	if err != nil || outcome == rowReleased || row.Path == "" {
 		return err
@@ -393,6 +418,26 @@ func (i *inbox) conclude(ctx context.Context, row inboxRow, outcome rowOutcome) 
 	}
 	_ = os.Remove(row.Path)
 	return nil
+}
+
+func (i *inbox) recordReceipt(tx *gorm.DB, id string) error {
+	if i.initialize != nil {
+		now, err := databaseNow(tx)
+		if err != nil {
+			return err
+		}
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&sharedInboxReceiptRow{ID: id, AcceptedAt: now}).Error; err != nil {
+			return err
+		}
+		if i.accepted.Add(1)%inboxSweepEvery == 0 {
+			return sweepSharedInboxReceipts(tx, now)
+		}
+		return nil
+	}
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&inboxReceiptRow{ID: id}).Error; err != nil {
+		return err
+	}
+	return i.sweepInboxReceipts(tx)
 }
 
 func (i *inbox) releaseForeignClaims(ctx context.Context, queue, fence string) error {
@@ -533,6 +578,25 @@ func openInbox(path string) (*inbox, error) {
 		_ = sqlDB.Close()
 		return nil, err
 	}
+	return box, nil
+}
+
+func openSharedInbox(db *store.NodeMySQL, key *credential.Box) (*inbox, error) {
+	ctx, cancel := context.WithTimeout(db.Context(), 20*time.Second)
+	defer cancel()
+	if err := db.Initialize(ctx, func(tx *gorm.DB) error {
+		return tx.Set("gorm:table_options", "ENGINE=InnoDB").AutoMigrate(&inboxRow{}, &sharedInboxReceiptRow{}, &localCursorRow{})
+	}); err != nil {
+		return nil, err
+	}
+	if err := db.WithORM(ctx, func(tx *gorm.DB) error {
+		return tx.Model(&inboxRow{}).Where("claim_until <> 0").Updates(map[string]any{"claim": "", "claim_until": 0}).Error
+	}); err != nil {
+		return nil, err
+	}
+	box := &inbox{key: key, db: db, close: func() error { return nil }, initialize: db.Initialize}
+	// Frequent promotions must not keep sending the next sweep further away.
+	box.accepted.Store(inboxSweepEvery - 1)
 	return box, nil
 }
 

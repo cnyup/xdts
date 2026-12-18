@@ -99,7 +99,7 @@ func (cursorRow) TableName() string { return "xdts_p2p_cursor" }
 type networkRow struct {
 	ID          string `gorm:"primaryKey;size:180"`
 	Certificate string `gorm:"size:64;not null"`
-	Body        []byte `gorm:"type:blob;not null"`
+	Body        []byte `gorm:"type:mediumblob;not null"`
 }
 
 // TableName maps the row to xdts_p2p_network.
@@ -109,7 +109,7 @@ type reportRow struct {
 	Sequence uint64 `gorm:"primaryKey;autoIncrement"`
 	ID       string `gorm:"size:64;not null;uniqueIndex"`
 	Route    string `gorm:"size:180;not null"`
-	Body     []byte `gorm:"type:blob;not null"`
+	Body     []byte `gorm:"type:longblob;not null"`
 	Class    string `gorm:"size:32;not null;index"`
 	Version  uint64 `gorm:"not null"`
 	At       int64  `gorm:"not null"`

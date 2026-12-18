@@ -249,14 +249,20 @@ func certificateID(certificate *x509.Certificate) string {
 
 func newPeerNetwork(ctx context.Context, box *inbox, id, certificate, advertise string) (*peerNetwork, *Coordinator, error) {
 	c := &Coordinator{db: box.db}
-	if err := box.db.WithORM(ctx, func(tx *gorm.DB) error {
+	prepare := box.db.WithORM
+	if box.initialize != nil {
+		prepare = box.initialize
+	}
+	if err := prepare(ctx, func(tx *gorm.DB) error {
 		if err := c.migrate(tx); err != nil {
 			return err
 		}
-		if err := tx.AutoMigrate(&networkRow{}, &discoveryRow{}); err != nil {
-			return err
-		}
-		// The SQLite inbox is exclusively opened by this process. Retire only
+		return tx.AutoMigrate(&networkRow{}, &discoveryRow{})
+	}); err != nil {
+		return nil, nil, err
+	}
+	if err := box.db.WithORM(ctx, func(tx *gorm.DB) error {
+		// The inbox is exclusively owned by this instance. Retire only
 		// its previous local session; remote peers retain their fencing state.
 		return tx.Model(&peerRow{}).Where("id = ?", id).Update("expires", int64(0)).Error
 	}); err != nil {

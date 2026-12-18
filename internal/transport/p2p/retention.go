@@ -1,6 +1,8 @@
 package p2p
 
 import (
+	"time"
+
 	"gorm.io/gorm"
 )
 
@@ -13,6 +15,8 @@ const (
 	inboxReceiptWindow = 1 << 20
 	// inboxSweepEvery is how many accepted deliveries pass between two sweeps of the receipts.
 	inboxSweepEvery = 256
+	// Shared Nodes keep a retry window measured by their storage server, including across promotion.
+	sharedInboxReceiptAge = 7 * 24 * time.Hour
 	// reportReceiptWindow is how many receipts of reports the node keeps behind the prefix that
 	// a Manager has confirmed. A receipt only has to outlive the window between the handoff to the
 	// spool and the removal of the report from the runtime outbox, and the reports that are not
@@ -36,6 +40,18 @@ func (i *inbox) sweepInboxReceipts(tx *gorm.DB) error {
 		return nil
 	}
 	return sweepReceipts(tx, "xdts_p2p_inbox_receipt", "rowid", "rowid", "rowid <= ?", newest-inboxReceiptWindow)
+}
+
+func sweepSharedInboxReceipts(tx *gorm.DB, now int64) error {
+	const table = "xdts_p2p_inbox_receipt"
+	// Existing receipts with an unknown acceptance time get a full retry window from the time
+	// they are first encountered. Both operations use the acceptance index and a bounded page.
+	if err := tx.Exec(`UPDATE `+table+` SET accepted_at = ? WHERE id IN (
+		SELECT id FROM (SELECT id FROM `+table+` WHERE accepted_at = 0 ORDER BY id LIMIT ?) AS legacy
+	)`, now, sweepBatch).Error; err != nil {
+		return err
+	}
+	return sweepReceipts(tx, table, "id", "accepted_at, id", "accepted_at > 0 AND accepted_at < ?", now-sharedInboxReceiptAge.Milliseconds())
 }
 
 // sweepReportReceipts keeps the receipts of the reports that a Manager has not confirmed, and those

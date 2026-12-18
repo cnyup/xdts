@@ -1,4 +1,4 @@
-import type { Command, Metric, NodeStatus, Pipeline, Snapshot } from './model'
+import type { Command, Metric, NodeStatus, Page, Pipeline, Snapshot } from './model'
 import { compareTime } from './ordering'
 import { lastAlarmEvents } from './alarm'
 
@@ -116,3 +116,32 @@ export function pipelineViews(snapshot: Snapshot) {
 }
 
 export const needsAttention = (row: PipelineView) => row.alarms > 0 || ['BLOCKED', 'ERROR', 'OFFLINE'].includes(row.state)
+
+export const needsReview = (row: PipelineView) =>
+  needsAttention(row) || (row.sync?.status === 'FAILED' && ['STOP', 'PAUSE', 'WAITING'].includes(row.state))
+
+export function pipelineNextAction(
+  row: PipelineView,
+  snapshot: Snapshot,
+  readable: (page: Page) => boolean,
+): { label: string; page: Page; filter?: string; view?: string } | undefined {
+  const pipe = row.pipeline
+  if (row.state === 'OFFLINE' && readable('nodes')) {
+    const node = snapshot.nodes.find((node) =>
+      (pipe.select_nodes?.includes(node.id) || pipe.load_nodes?.includes(node.id)) &&
+      (node.status === 'OFFLINE' || !node.enabled),
+    )
+    return { label: '检查节点', page: 'nodes', filter: node?.id, view: node ? 'details' : '' }
+  }
+  if (row.sync?.status === 'FAILED' && needsReview(row) && readable('fullsync'))
+    return { label: '查看失败的全量', page: 'fullsync', filter: pipe.id }
+  if (row.alarms > 0 && readable('alarms'))
+    return { label: '查看告警', page: 'alarms', filter: pipe.id, view: 'current' }
+  if (needsReview(row) && readable('logs'))
+    return { label: '排查异常', page: 'logs', filter: pipe.id, view: 'errors' }
+  if (readable('fullsync') && (row.state === 'FULL_SYNC' ||
+    (row.state === 'STOP' && !pipe.checkpoint_initialized && !row.sync)))
+    return { label: row.state === 'FULL_SYNC' ? '查看全量进度' : '准备首次全量', page: 'fullsync', filter: pipe.id }
+  if ((row.state === 'STOP' || row.state === 'PAUSE') && row.channel && readable('channels'))
+    return { label: '查看所属通道', page: 'channels', filter: row.channel.id }
+}
