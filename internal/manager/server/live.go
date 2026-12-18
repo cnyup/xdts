@@ -40,6 +40,31 @@ func (s *handler) liveRead(r *http.Request, resource string) ([]byte, int) {
 	return response.Body, int(response.Status)
 }
 
+// Cache only the most recent immutable decoded view. Every listener still
+// authenticates and receives its own authorized bytes before comparing them.
+type liveSnapshot struct {
+	body   []byte
+	fields map[string]json.RawMessage
+	id     [32]byte
+}
+
+func (s *handler) decodeLive(body []byte) *liveSnapshot {
+	if cached := s.liveView.Load(); cached != nil && bytes.Equal(body, cached.body) {
+		return cached
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil || fields == nil {
+		return nil
+	}
+	// Keep uint64 revisions exact in JavaScript.
+	if v := fields["revision"]; len(v) > 0 && v[0] != '"' {
+		fields["revision"], _ = json.Marshal(string(v))
+	}
+	view := &liveSnapshot{body: bytes.Clone(body), fields: fields, id: sha256.Sum256(body)}
+	s.liveView.Store(view)
+	return view
+}
+
 func (s *handler) events(w http.ResponseWriter, r *http.Request) {
 	select {
 	case s.listeners <- struct{}{}:
@@ -62,17 +87,14 @@ func (s *handler) events(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		var current map[string]json.RawMessage
-		if json.Unmarshal(body, &current) != nil || current == nil {
+		view := s.decodeLive(body)
+		if view == nil {
 			if previous == nil {
 				w.WriteHeader(500)
 			}
 			return
 		}
-		// Keep the revision as an exact decimal string in JavaScript.
-		if v, ok := current["revision"]; ok && len(v) > 0 && v[0] != '"' {
-			current["revision"], _ = json.Marshal(string(v))
-		}
+		current := view.fields
 		changes := map[string]json.RawMessage{}
 		for k, v := range current {
 			if !bytes.Equal(previous[k], v) {
@@ -96,7 +118,7 @@ func (s *handler) events(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return
 			}
-			id := sha256.Sum256(body)
+			id := view.id
 			if _, err = fmt.Fprintf(w, "id: %x\ndata: %s\n\n", id[:12], payload); err != nil {
 				return
 			}

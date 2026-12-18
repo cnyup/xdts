@@ -3,12 +3,14 @@ package mysql
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"math"
 	"time"
 	"uuid"
 
 	statemodel "xdts.io/mysql/internal/manager/state"
 
+	driver "github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -31,6 +33,22 @@ func (*managerLockRow) TableName() string { return "xdts_manager_lock" }
 
 const managerMaintenanceTTL = 4 * time.Second
 
+// Do not log the driver message: it may contain SQL or business values.
+func stateFailure(stage string, err error) error {
+	kind, code := "storage", uint16(0)
+	var sqlErr *driver.MySQLError
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		kind = "timeout"
+	case errors.Is(err, context.Canceled):
+		kind = "cancelled"
+	case errors.As(err, &sqlErr):
+		kind, code = "mysql", sqlErr.Number
+	}
+	slog.Error("manager state operation failed", "stage", stage, "category", kind, "mysql_code", code)
+	return errors.New("manager atomic state transaction failed")
+}
+
 // WithState runs one owner operation against the newest committed database
 // state. Load and Save invoked by the callback use this exact transaction.
 // The caller owns destination and restores its working mirror on any error.
@@ -43,6 +61,21 @@ func (r *Repository) WithState(ctx context.Context, destination *statemodel.Stat
 // version. The transaction can replace destination on a cache miss but cannot
 // edit its previous contents, so a shallow restore suffices on failure.
 func (r *Repository) ReadState(ctx context.Context, destination *statemodel.State) (uint64, error) {
+	// The single owner never mutates its mirror concurrently. On a cache hit
+	// the committed version SELECT is the read's linearization point; a miss
+	// still needs the coordination lock for the multi-table refresh.
+	if destination != nil && r.active == nil && r.boundTx == nil && r.cacheValid && r.loaded && r.cacheOwner == destination {
+		var lock managerLockRow
+		err := r.db.WithORM(ctx, func(db *gorm.DB) error {
+			return db.Where("record_key = ?", "manager").Take(&lock).Error
+		})
+		if err != nil {
+			return 0, stateFailure("read_version", err)
+		}
+		if lock.RecordKey == "manager" && lock.ID != uuid.Nil() && lock.Sequence == 1 && lock.Version == r.cacheVersion {
+			return lock.Version, nil
+		}
+	}
 	before := *destination
 	if err := r.WithState(ctx, destination, func() error { return nil }); err != nil {
 		*destination = before
@@ -143,7 +176,7 @@ func (r *Repository) withState(ctx context.Context, destination *statemodel.Stat
 	if err != nil {
 		r.cacheValid, r.loaded = false, false
 		r.committed, r.cacheOwner = nil, nil
-		return false, errors.New("manager atomic state transaction failed")
+		return false, stateFailure("transaction", err)
 	}
 	if working == nil {
 		return false, nil

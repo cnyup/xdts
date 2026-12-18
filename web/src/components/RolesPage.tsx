@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import { PageTabs } from './PageTabs'
 import { useState } from 'react'
 import { Plus, ShieldCheck } from 'lucide-react'
@@ -54,8 +55,10 @@ function RoleEditor({
   const [draft, setDraft] = useState(role)
   const [review, setReview] = useState(false)
   const [error, setError] = useState('')
-  const { snapshot, busy, saveRole } = useConsole()
-  const assigned = snapshot.users.filter((u) => u.role === role.id)
+  const users = useConsole(s => s.snapshot.users)
+  const busy = useConsole(s => s.busy)
+  const saveRole = useConsole(s => s.saveRole)
+  const assigned = users.filter((u) => u.role === role.id)
   const grants = draft.permissions
   function change(pages: Page[], value: Access | '') {
     setDraft((current) => {
@@ -239,7 +242,8 @@ function RoleEditor({
 }
 
 export function RolesPage() {
-  const { snapshot, user, busy, saveRole, mutate, navigate } = useConsole()
+  const snapshot = useConsole(useShallow(({ snapshot: { roles, users, revision } }) => ({ roles, users, revision })))
+  const { user, busy, saveRole, mutate, navigate } = useConsole(useShallow(({ user, busy, saveRole, mutate, navigate }) => ({ user, busy, saveRole, mutate, navigate })))
   const [editor, setEditor] = useState<{ role: AccessRole; revision: Revision }>()
   const [deleting, setDeleting] = useState<{ role: AccessRole; revision: Revision }>()
   const [assign, setAssign] = useState<{ user: User; role: AccessRole; revision: Revision }>()

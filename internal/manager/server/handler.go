@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	runtimev1alpha1 "xdts.io/mysql/proto/runtime/v1alpha1"
@@ -21,6 +22,7 @@ type Config struct {
 }
 
 type handler struct {
+	liveView   atomic.Pointer[liveSnapshot]
 	listeners  chan struct{}
 	config     Config
 	dispatcher Dispatcher

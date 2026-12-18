@@ -64,6 +64,23 @@ func (e *Engine) weightedGroups(batch *datav1alpha1.DataBatch) ([]weightedGroup,
 	return groups, nil
 }
 
+// sameInsertRun keeps fallback rows together without swallowing an adjacent
+// INSERT run. buildInsertGroup still checks exact generated SQL and policy.
+func sameInsertRun(first, next *datav1alpha1.RowEvent) bool {
+	if first.Kind != "insert" || next.Kind != "insert" {
+		return first.Kind != "insert" && next.Kind != "insert"
+	}
+	if first.Schema != next.Schema || first.Table != next.Table || len(first.After) != len(next.After) {
+		return false
+	}
+	for column := range first.After {
+		if _, ok := next.After[column]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // buildInsertGroup combines only adjacent, identical MySQL INSERT shapes. It never
 // sorts rows or mixes tables, policies, updates, deletes or source transactions.
 func buildInsertGroup(events []*datav1alpha1.RowEvent, policy, syncMode string) (string, []any, error) {

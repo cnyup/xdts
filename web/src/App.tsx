@@ -87,7 +87,8 @@ export function App() {
 
 function Workspace({ user }: { user: User }) {
   const { page, filter, snapshot, updatedAt, loading, error, notice, navigate, refresh, receive, logout, dismiss } =
-    useConsole()
+    useConsole(useShallow(({ page, filter, snapshot, updatedAt, loading, error, notice, navigate, refresh, receive, logout, dismiss }) =>
+      ({ page, filter, snapshot, updatedAt, loading, error, notice, navigate, refresh, receive, logout, dismiss })))
   const [menuOpen, setMenuOpen] = useState(false)
   const [compact, setCompact] = useState(() => {
     try {

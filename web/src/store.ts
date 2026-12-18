@@ -7,6 +7,7 @@ import type { AccessRole, ChannelState, Command, CommandInput, Entity, Page, Res
 import { text } from './i18n'
 
 const pages = new Set<string>(['roles', 'fullsync', 'topology', 'overview', 'consistency_checks', 'transport', 'metrics', 'logs', 'positions', 'commands', 'audit', 'channels', 'pipelines', 'mappings', 'nodes', 'sources', 'scripts', 'users', 'alarm_rules', 'notification_receivers', 'alarms'])
+const snapshotCollections = (Object.keys(emptySnapshot) as (keyof Snapshot)[]).filter(key => key !== 'revision')
 
 interface ConsoleRoute {page: Page; filter: string; view: string}
 
@@ -65,6 +66,8 @@ export const useConsole = create<ConsoleState>((set, get) => {
   let refreshFailure = ''
   // 保存、命令之后的刷新撞上在途的刷新时，等在途的结束后补做：在途的那次可能读在保存之前。
   let queuedRefresh: { explicit: boolean } | null = null
+  // 记录 HTTP 刷新期间由 SSE 替换的集合，包括被清空的集合。
+  let refreshCollections: Set<keyof Snapshot> | null = null
   // 会话切换时，即使再次登录同一账号，在途请求的完成回调也不能修改新会话。
   let session = new AbortController()
   function changeSession() {
@@ -72,6 +75,7 @@ export const useConsole = create<ConsoleState>((set, get) => {
     session = new AbortController()
     refreshFailure = ''
     queuedRefresh = null
+    refreshCollections = null
     set({ loading: false, busy: false, notice: '', error: '', updatedAt: '', refreshVersion: 0 })
     return session.signal
   }
@@ -109,8 +113,13 @@ export const useConsole = create<ConsoleState>((set, get) => {
       if (!user) return
       const revision = patch.revision ?? (initial ? 0 : snapshot.revision)
       if (!/^\d+$/.test(String(revision)) || BigInt(revision) < BigInt(snapshot.revision)) return
-      const merged = { ...(initial ? emptySnapshot : snapshot), ...patch, revision }
-      set({ snapshot: normalizeSnapshot(merged), updatedAt: new Date().toISOString() })
+      const next = normalizeSnapshot({ ...patch, revision }, initial ? emptySnapshot : snapshot)
+      if (refreshCollections) {
+        for (const key of snapshotCollections) {
+          if (initial || Object.hasOwn(patch, key)) refreshCollections.add(key)
+        }
+      }
+      set({ snapshot: next, updatedAt: new Date().toISOString() })
     },
     async initialise() {
       const signal = changeSession()
@@ -149,12 +158,23 @@ export const useConsole = create<ConsoleState>((set, get) => {
         return
       }
       const { signal } = session
+      const liveCollections = new Set<keyof Snapshot>()
+      refreshCollections = liveCollections
       set({ loading: true })
       try {
         const snapshot = await loadSnapshot(signal)
         if (signal.aborted) return
-        if (BigInt(snapshot.revision) < BigInt(get().snapshot.revision)) return
-        set({ snapshot: normalizeSnapshot(snapshot), updatedAt: new Date().toISOString(), refreshVersion: get().refreshVersion + Number(explicit) })
+        const current = get().snapshot
+        const revision = BigInt(snapshot.revision)
+        const currentRevision = BigInt(current.revision)
+        if (revision < currentRevision) return
+        const next = normalizeSnapshot(snapshot)
+        // 配置版本相同时，保留刷新期间收到的实时集合，其余集合使用 HTTP 结果。
+        if (revision === currentRevision) {
+          for (const key of liveCollections) Object.assign(next, { [key]: current[key] })
+        }
+        set({ snapshot: next, updatedAt: new Date().toISOString(),
+          refreshVersion: get().refreshVersion + Number(explicit) })
         if (refreshFailure && get().error === refreshFailure) set({ error: '' })
         refreshFailure = ''
       } catch (error) {
@@ -162,6 +182,7 @@ export const useConsole = create<ConsoleState>((set, get) => {
         if (!signal.aborted) refreshFailure = get().error
       } finally {
         if (!signal.aborted) {
+          refreshCollections = null
           set({ loading: false })
           const next = queuedRefresh
           queuedRefresh = null

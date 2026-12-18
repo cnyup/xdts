@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
+	"encoding/hex"
 	"strconv"
 
 	runtimev1alpha1 "xdts.io/mysql/proto/runtime/v1alpha1"
@@ -44,25 +45,43 @@ type verifyHasher struct {
 // image makes the image of a row, which is given as the values of the compared columns in the order of the shape.
 func (h *verifyHasher) image(values []*valuev1alpha1.SQLValue, withKey bool) verifyImage {
 	for index, family := range h.shape.families {
-		h.canon[index] = canonicalValue(family, values[index])
+		if family != runtimev1alpha1.VerifyFamilyBinary {
+			h.canon[index] = canonicalValue(family, values[index])
+		}
+	}
+	// Preserve the existing digest byte stream without intermediate hex strings.
+	appendColumn := func(index int) {
+		if h.shape.families[index] != runtimev1alpha1.VerifyFamilyBinary {
+			h.buffer = append(h.buffer, h.canon[index]...)
+			return
+		}
+		v := values[index]
+		if v == nil || v.IsNull() || v.GetValue() == nil {
+			h.buffer = append(h.buffer, 'N')
+			return
+		}
+		h.buffer = hex.AppendEncode(append(h.buffer, 'b'), valueBytes(v))
 	}
 	h.buffer = h.buffer[:0]
 	for position, index := range h.shape.keys {
 		if position > 0 {
 			h.buffer = append(h.buffer, 0)
 		}
-		h.buffer = append(h.buffer, h.canon[index]...)
+		appendColumn(index)
 	}
 	var image verifyImage
 	keyed := len(h.shape.keys) > 0
 	if keyed {
 		image.keyHash = hashPrefix(h.buffer)
 	}
-	for _, text := range h.canon {
+	for index := range h.canon {
 		h.buffer = append(h.buffer, 0)
-		h.buffer = append(h.buffer, text...)
+		appendColumn(index)
 	}
 	image.rowHash = hashPrefix(h.buffer)
+	if cap(h.buffer) > 1<<20 {
+		h.buffer = nil
+	}
 	if keyed {
 		image.bucket = int(image.keyHash % runtimev1alpha1.MaxVerifyBuckets)
 	} else {
@@ -77,7 +96,13 @@ func (h *verifyHasher) image(values []*valuev1alpha1.SQLValue, withKey bool) ver
 			}
 		}
 		for _, index := range positions {
-			image.key = append(image.key, rowText(values[index], h.shape.families[index]))
+			text := rowText(values[index], h.shape.families[index])
+			// Key tuples double as repair arguments. Never advertise a prefix as an identity.
+			if keyed && len(text) > runtimev1alpha1.MaxVerifyKeyValue {
+				image.key = nil
+				return image
+			}
+			image.key = append(image.key, truncateText(text, runtimev1alpha1.MaxVerifyKeyValue))
 		}
 	}
 	return image

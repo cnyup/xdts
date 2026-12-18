@@ -88,6 +88,9 @@ func (m *Manager) issueConsistencyRepair(state *telemetryv1alpha1.ConsistencySta
 	}
 	command := &runtimev1alpha1.Command{PipelineId: pipeline.Id, Action: planned.Action, Schema: planned.SourceSchema, Table: planned.SourceTable, KeyColumns: slices.Clone(planned.KeyColumns)}
 	for _, key := range planned.Keys {
+		if consistency.KeyMayBeTruncated(key.Values) {
+			return errors.New("the stored repair key may be truncated; repeat the consistency check before repair")
+		}
 		command.Keys = append(command.Keys, &runtimev1alpha1.KeyTuple{Values: slices.Clone(key.Values)})
 	}
 	if err := command.ValidateKeyArguments(); err != nil {

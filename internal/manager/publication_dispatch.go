@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"xdts.io/mysql/internal/iproto"
+	"xdts.io/mysql/internal/manager/consistency"
 	"xdts.io/mysql/internal/manager/resources"
 	statemodel "xdts.io/mysql/internal/manager/state"
 	"xdts.io/mysql/internal/manager/validation"
@@ -15,6 +16,7 @@ import (
 	corev1alpha1 "xdts.io/mysql/proto/core/v1alpha1"
 	metav1 "xdts.io/mysql/proto/meta/v1"
 	runtimev1alpha1 "xdts.io/mysql/proto/runtime/v1alpha1"
+	telemetryv1alpha1 "xdts.io/mysql/proto/telemetry/v1alpha1"
 )
 
 const publicationClaimTTL = 20 * time.Second
@@ -102,6 +104,9 @@ func (m *Manager) validPublication(pending statemodel.OutboundMessage) bool {
 		}) {
 			return false
 		}
+		if isKeyAction(command.Action) && !m.validKeyPublication(command) {
+			return false
+		}
 		if command.PipelineId == "" {
 			return true
 		}
@@ -116,6 +121,18 @@ func (m *Manager) validPublication(pending statemodel.OutboundMessage) bool {
 		}
 	}
 	return false
+}
+
+func (m *Manager) validKeyPublication(command *runtimev1alpha1.Command) bool {
+	for _, key := range command.Keys {
+		if consistency.KeyMayBeTruncated(key.GetValues()) {
+			// The queue uses the same KeyTuple for both explicit and consistency-generated commands.
+			return slices.ContainsFunc(m.state.Snapshot.Audit, func(record *telemetryv1alpha1.AuditRecord) bool {
+				return record.GetResource() == "commands/"+command.Id && record.GetUserId() != ""
+			})
+		}
+	}
+	return true
 }
 
 func (m *Manager) handlePublicationResult(req *runtimev1alpha1.Request) (*runtimev1alpha1.Response, bool) {

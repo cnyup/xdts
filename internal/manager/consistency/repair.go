@@ -325,6 +325,10 @@ func planRepair(cycle *telemetryv1alpha1.ConsistencyCycle, check *corev1alpha1.C
 	case !cycle.Manual && problem.RepairAttempts >= MaxRepairAttempts:
 		problem.Reason = clip("not corrected: "+gaveUp(problem.RepairAttempts), MaxReasonBytes)
 		return
+	case problem.Partial || unit.Partial || said.Partial:
+		// A budget limit can leave a bucket incomplete. A later comparison may include it.
+		problem.Reason = "repair skipped because the comparison is incomplete. Run a complete comparison before retrying."
+		return
 	case !unit.Repairable:
 		attempt(notRepairable(unit.RepairReason))
 		return
@@ -435,7 +439,7 @@ func repairKeys(columns []string, lists ...[]*runtimev1alpha1.KeyTuple) [][]stri
 	for _, list := range lists {
 		for _, key := range list {
 			values := key.GetValues()
-			if !nameableKey(values, len(columns)) {
+			if !nameableKey(values, len(columns)) || KeyMayBeTruncated(values) {
 				continue
 			}
 			var identity strings.Builder
@@ -450,6 +454,14 @@ func repairKeys(columns []string, lists ...[]*runtimev1alpha1.KeyTuple) [][]stri
 		}
 	}
 	return kept
+}
+
+// KeyMayBeTruncated reports whether an old node could have emitted the same
+// tuple by truncating a longer key component at a UTF-8 character boundary.
+func KeyMayBeTruncated(values []string) bool {
+	return slices.ContainsFunc(values, func(value string) bool {
+		return len(value) >= runtimev1alpha1.MaxVerifyKeyValue-utf8.UTFMax+1 && len(value) <= runtimev1alpha1.MaxVerifyKeyValue
+	})
 }
 
 func nameableKey(values []string, columns int) bool {
