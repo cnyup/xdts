@@ -181,7 +181,7 @@ export function PositionsPage() {
     action: 'reset-position' | 'delete-position'
   } | null>(null)
   const rows = snapshot.statuses.filter(
-    (status) => (!node || status.node_id === node) && (!pipeline || status.pipeline_id === pipeline),
+    (status) => status.stage !== 'CONFIGURATION' && (!node || status.node_id === node) && (!pipeline || status.pipeline_id === pipeline),
   )
   const columns: TableColumn<NodeStatus>[] = [
     { title: text.node, render: (status) => referenceLabel(snapshot, 'nodes', status.node_id) },

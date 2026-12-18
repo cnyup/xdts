@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"strings"
 )
@@ -26,6 +27,27 @@ func (s *Scope) Load(key string, value any) (bool, error) {
 		return false, err
 	}
 	return s.storage.Load(key, value)
+}
+
+// KeysInRange limits both bounds to this owner's key space.
+func (s *Scope) KeysInRange(ctx context.Context, start, end string, limit int) ([]string, error) {
+	first, err := s.key(start)
+	if err != nil {
+		return nil, err
+	}
+	last, err := s.key(end)
+	if err != nil {
+		return nil, err
+	}
+	lister, ok := s.storage.(KeyRangeLister)
+	if !ok {
+		return nil, errors.New("runtime store does not support key ranges")
+	}
+	keys, err := lister.KeysInRange(ctx, first, last, limit)
+	for i := range keys {
+		keys[i] = strings.TrimPrefix(keys[i], s.prefix)
+	}
+	return keys, err
 }
 
 // Save commits one private document.

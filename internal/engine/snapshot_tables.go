@@ -46,7 +46,7 @@ func (e *Engine) readSnapshotTables(ctx context.Context, conn *sql.Conn) ([]snap
 			rows.Close()
 			return nil, errors.New("snapshot table enumeration read failed")
 		}
-		if strings.HasPrefix(name, "xdts_") {
+		if strings.HasPrefix(strings.ToLower(name), "xdts_") {
 			continue
 		}
 		pair, selectErr := e.sourcePair(schema, name)

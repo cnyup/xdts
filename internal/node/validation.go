@@ -55,6 +55,13 @@ func (n *runtimeOwner) validateRuntimeConfiguration(cfg *runtimev1alpha1.Runtime
 // validateSourceCommand checks the receiving node's source ownership. A command
 // that is inconsistent in itself, or addressed to another node, never becomes valid.
 func (n *runtimeOwner) validateSourceCommand(cmd *runtimev1alpha1.Command) error {
+	if cmd.SnapshotResume && cmd.Action != "full-sync" {
+		return transport.Permanent(errors.New("snapshot recovery requires a full sync command"))
+	}
+	if cmd.FullSyncCompletion != "" && (cmd.Action != "full-sync" ||
+		cmd.FullSyncCompletion != runtimev1alpha1.FullSyncKeepPaused && cmd.FullSyncCompletion != runtimev1alpha1.FullSyncStartIncremental) {
+		return transport.Permanent(errors.New("invalid full sync completion action"))
+	}
 	switch cmd.Action {
 	case "test-source", "list-databases", "list-tables", "list-columns":
 	case "sync-keys", "delete-keys":

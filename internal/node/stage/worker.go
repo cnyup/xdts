@@ -3,6 +3,7 @@ package stage
 import (
 	"context"
 	"errors"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -14,11 +15,12 @@ import (
 // same processor concurrently. An inline transform-to-load handoff already
 // holds the gate.
 type queueWorker struct {
-	gate      chan struct{}
-	closed    bool
-	config    *runtimev1alpha1.PipelineConfig
-	revision  uint64
-	processor Processor
+	gate          chan struct{}
+	closed        bool
+	config        *runtimev1alpha1.PipelineConfig
+	revision      uint64
+	processor     Processor
+	nextReceiptGC time.Time
 }
 
 // NewWorker scopes reuse to one subscription's lifetime. The parent executor

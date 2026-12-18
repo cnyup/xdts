@@ -81,20 +81,41 @@ func (n *runtimeOwner) admitStageIndex(key string, record journal.Record) bool {
 	}
 	size := record.BodyBytes()
 	index := journal.Record{At: record.At, Size: size}
-	if victims := n.displaceOldestStages(size); len(victims) > 0 {
+	pinned := n.pinnedStageKeys()
+	budgetSize := size
+	if _, exists := pinned[key]; exists {
+		budgetSize = 0
+	}
+	if victims := n.displaceOldestStages(budgetSize, pinned); len(victims) > 0 {
 		index.Evict, index.EvictMore = victims[0], victims[1:]
 		slog.Debug("stage journal records displaced",
 			slog.Int("count", len(victims)), slog.Int("records", len(n.state.Stages)+1),
-			slog.Int64("bytes", n.stageIndexBytes()+size), slog.Int64("budget_bytes", stageJournalBytes))
+			slog.Int64("bytes", n.stageIndexBytes(pinned)+budgetSize), slog.Int64("budget_bytes", stageJournalBytes))
 	}
 	n.state.Stages[key] = index
 	return true
 }
 
-// stageIndexBytes is the total size of the bodies the index stands for.
-func (n *runtimeOwner) stageIndexBytes() int64 {
+func (n *runtimeOwner) pinnedStageKeys() map[string]struct{} {
+	if len(n.state.OrderedReady) == 0 {
+		return nil
+	}
+	pinned := make(map[string]struct{})
+	for _, entries := range n.state.OrderedReady {
+		for _, entry := range entries {
+			pinned[entry.StageKey] = struct{}{}
+		}
+	}
+	return pinned
+}
+
+// stageIndexBytes is the total size of evictable journal bodies.
+func (n *runtimeOwner) stageIndexBytes(pinned map[string]struct{}) int64 {
 	var total int64
-	for _, index := range n.state.Stages {
+	for key, index := range n.state.Stages {
+		if _, exists := pinned[key]; exists {
+			continue
+		}
 		total += index.Size
 	}
 	return total
@@ -104,15 +125,15 @@ func (n *runtimeOwner) stageIndexBytes() int64 {
 // bodies of size bytes, fits within the limits of the journal, or the admission has displaced as
 // many as it may. It returns their keys, oldest first. Their bodies are still in the store: the
 // caller names the keys in the entry it admits, which is what reclaims them.
-func (n *runtimeOwner) displaceOldestStages(size int64) []string {
+func (n *runtimeOwner) displaceOldestStages(size int64, pinned map[string]struct{}) []string {
 	budget := stageJournalBytes
-	total := n.stageIndexBytes()
+	total := n.stageIndexBytes(pinned)
 	var victims []string
 	for len(n.state.Stages) >= stageJournalLimit || total+size > budget {
 		if len(victims) == stageEvictionsPerAdmission {
 			break
 		}
-		key, found := n.oldestStage()
+		key, found := n.oldestStage(pinned)
 		if !found {
 			break
 		}
@@ -126,9 +147,12 @@ func (n *runtimeOwner) displaceOldestStages(size int64) []string {
 // oldestStage is the key of the entry that was committed first, and of those that were committed
 // together the one that sorts first. It looks at every entry, which is what the one record that
 // most admissions displace costs, and what a few more cost the admissions that trim a journal.
-func (n *runtimeOwner) oldestStage() (key string, found bool) {
+func (n *runtimeOwner) oldestStage(pinned map[string]struct{}) (key string, found bool) {
 	var oldest time.Time
 	for candidate, index := range n.state.Stages {
+		if _, exists := pinned[candidate]; exists {
+			continue
+		}
 		if !found || index.At.Before(oldest) || index.At.Equal(oldest) && candidate < key {
 			key, oldest, found = candidate, index.At, true
 		}
@@ -139,7 +163,7 @@ func (n *runtimeOwner) oldestStage() (key string, found bool) {
 // commitStageWithTelemetry saves output, counters and index atomically. It returns
 // handled=false for stores without transactions or when an earlier counter reservation
 // requires the stepwise path.
-func (n *runtimeOwner) commitStageWithTelemetry(request requestMessage) (record journal.Record, handled bool, err error) {
+func (n *runtimeOwner) commitStageWithTelemetry(request requestMessage, ready *OrderedReadyBatch) (record journal.Record, handled bool, err error) {
 	key := request.stageKey
 	if _, ok := n.store.(store.Transactor); !ok || !journal.ValidKey(key) {
 		return journal.Record{}, false, nil
@@ -178,10 +202,16 @@ func (n *runtimeOwner) commitStageWithTelemetry(request requestMessage) (record 
 		// A committed record without an index entry is left to the stepwise path.
 		return saved, err != nil, err
 	}
+	if ready != nil {
+		n.pinOrderedReady(request.batch, *ready)
+	}
 	n.admitStageIndex(key, saved)
 	if err := n.saveWith(items...); err != nil {
 		// saveWith restored the durable state, MetricStreams and index included.
 		return journal.Record{}, true, err
+	}
+	if ready != nil {
+		n.notifyOrderedLoad(request.batch.PipelineId)
 	}
 	if err := n.cleanupStageEvictions(); err != nil {
 		return journal.Record{}, true, err
@@ -249,6 +279,9 @@ func (n *runtimeOwner) saveStageJournal(key string, record journal.Record) (jour
 func (n *runtimeOwner) initializeStageJournal() error {
 	if len(n.state.Stages) > stageJournalLimit {
 		return errors.New("persisted stage journal index exceeds limit")
+	}
+	if err := n.validateOrderedReady(); err != nil {
+		return err
 	}
 	changed := false
 	for key, index := range n.state.Stages {

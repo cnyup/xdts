@@ -2,11 +2,13 @@ package manager
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 
 	"xdts.io/mysql/internal/manager/resources"
 	core "xdts.io/mysql/proto/core/v1alpha1"
 	runtimepb "xdts.io/mysql/proto/runtime/v1alpha1"
+	telemetryv1alpha1 "xdts.io/mysql/proto/telemetry/v1alpha1"
 )
 
 func customRole(s *runtimepb.Snapshot, id string) *core.AccessRole {
@@ -70,6 +72,9 @@ func allowed(s *runtimepb.Snapshot, role string, req *runtimepb.Request) bool {
 			resource = "sources"
 		case "full-sync", "cancel-full-sync":
 			resource = "fullsync"
+			if isFullSyncAction(cmd.Action) && cmd.FullSyncCompletion == runtimepb.FullSyncStartIncremental && grants["channels"] != "write" {
+				return false
+			}
 		case "delete-position", "reset-position":
 			resource = "positions"
 		case "sync-keys", "delete-keys":
@@ -110,6 +115,12 @@ func restrictSnapshot(v *runtimepb.Snapshot, role string) {
 	for i := 0; i < fields.Len(); i++ {
 		f := fields.Get(i)
 		if f.Name() == "revision" || f.Name() == "roles" {
+			continue
+		}
+		if f.Name() == "statuses" && r.GetPermissions()["positions"] == "" && r.GetPermissions()["pipelines"] != "" {
+			v.Statuses = slices.DeleteFunc(v.Statuses, func(status *telemetryv1alpha1.NodeStatus) bool {
+				return status.Stage != configurationStage
+			})
 			continue
 		}
 		if !allowed(v, role, &runtimepb.Request{Resource: strings.ReplaceAll(string(f.Name()), "_", "-"), Method: http.MethodGet}) {

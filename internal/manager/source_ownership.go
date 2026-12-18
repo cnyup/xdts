@@ -7,6 +7,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"xdts.io/mysql/internal/engine/database"
 	"xdts.io/mysql/internal/iproto"
 	corev1alpha1 "xdts.io/mysql/proto/core/v1alpha1"
 	runtimev1alpha1 "xdts.io/mysql/proto/runtime/v1alpha1"
@@ -43,6 +44,39 @@ func (m *Manager) bindPipelineSources(p *corev1alpha1.Pipeline, before *corev1al
 		}
 	}
 	p.SelectNodes, p.ExtractNodes, p.LoadNodes = []string{source.NodeId}, []string{source.NodeId}, []string{target.NodeId}
+	_, sourceCommandGC := source.Properties[database.AtomicCommandReceiptGCProperty]
+	_, targetCommandGC := target.Properties[database.AtomicCommandReceiptGCProperty]
+	if sourceCommandGC || targetCommandGC {
+		return m.ensureAtomicReceiptNodes(true, true, source.NodeId, target.NodeId)
+	}
+	_, sourceGC := source.Properties[database.AtomicReceiptGCProperty]
+	_, targetGC := target.Properties[database.AtomicReceiptGCProperty]
+	if sourceGC || targetGC {
+		return m.ensureAtomicReceiptNodes(true, false, source.NodeId, target.NodeId)
+	}
+	if source.Properties[database.AtomicReceiptSchemaProperty] != "" || target.Properties[database.AtomicReceiptSchemaProperty] != "" {
+		return m.ensureAtomicReceiptNodes(false, false, source.NodeId, target.NodeId)
+	}
+	return nil
+}
+
+func (m *Manager) ensureAtomicReceiptNodes(gc, commandGC bool, ids ...string) error {
+	for _, id := range ids {
+		index := slices.IndexFunc(m.state.Snapshot.Nodes, func(node *corev1alpha1.Node) bool { return node.Id == id })
+		if index < 0 {
+			return errors.New("all nodes using this datasource must support atomic load receipts")
+		}
+		capabilities := m.state.Snapshot.Nodes[index].GetSystem().GetCapabilities()
+		if !slices.Contains(capabilities, runtimev1alpha1.CapabilityAtomicLoadReceipt) {
+			return errors.New("all nodes using this datasource must support atomic load receipts")
+		}
+		if gc && !slices.Contains(capabilities, runtimev1alpha1.CapabilityAtomicReceiptGC) {
+			return errors.New("all nodes using this datasource must support atomic receipt collection")
+		}
+		if commandGC && !slices.Contains(capabilities, runtimev1alpha1.CapabilityAtomicCommandReceiptGC) {
+			return errors.New("all nodes using this datasource must support command receipt collection")
+		}
+	}
 	return nil
 }
 

@@ -76,6 +76,9 @@ func (o JSONOptions) jsonValue(value reflect.Value) (any, error) {
 			if name == "" {
 				name = field.Name
 			}
+			if omitZeroMessageJSONField(value.Type(), name) && value.Field(i).IsZero() {
+				continue
+			}
 			if fields != nil {
 				descriptor := fields.ByName(protoreflect.Name(name))
 				if descriptor != nil && o.OmitEmpty != nil && o.OmitEmpty(descriptor) && isEmptyJSONValue(value.Field(i)) {

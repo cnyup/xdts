@@ -43,7 +43,7 @@ func (e *Executor) notifyLoadFailure(ctx context.Context, pc *runtimev1alpha1.Pi
 	if batch.Generation == 0 {
 		return
 	}
-	control := &runtimev1alpha1.PipelineControl{Id: metav1.NewID(), Kind: iproto.ControlCommitFailed, PipelineId: batch.PipelineId, Epoch: batch.Epoch, Generation: batch.Generation, Leadership: batch.Leadership, Position: batch.Position, SourceId: worker.SourceID(pc), BatchId: batch.Id, Initialized: true}
+	control := &runtimev1alpha1.PipelineControl{Id: metav1.NewID(), Kind: iproto.ControlCommitFailed, PipelineId: batch.PipelineId, Epoch: batch.Epoch, Generation: batch.Generation, Leadership: batch.Leadership, Position: batch.Position, SourceId: worker.SourceID(pc), BatchId: batch.Id, Initialized: true, WindowSequence: batch.WindowSequence}
 	job, err := e.encoder.Build(runtimev1alpha1.KindControl, batch.PipelineId, batch.Revision, control, iproto.ControlRoute(batch.PipelineId), pc.Token, batch.Id)
 	if err == nil {
 		noticeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failureNoticeTimeout)
@@ -85,7 +85,12 @@ func (e *Executor) process(ctx context.Context, requiredStage string, body []byt
 	// A dedicated transform worker must never reach inline Load.
 	batch := envelope.GetData()
 	stage := batch.GetStage()
-	if requiredStage != "" && (requiredStage != stage || stage == "transform" && !batch.Windowed) {
+	ordered := batch.GetWindowSequence() != 0
+	localLoad := requiredStage == "ordered-load"
+	if localLoad != (ordered && stage == "load") || localLoad && envelope.NodeId != e.nodeID {
+		return transport.Permanent(errors.New("invalid ordered load delivery"))
+	}
+	if !localLoad && requiredStage != "" && (requiredStage != stage || stage == "transform" && !batch.Windowed) {
 		return transport.Permanent(errors.New("invalid pipeline worker assignment"))
 	}
 	if stage != "transform" && stage != "load" {
@@ -98,6 +103,9 @@ func (e *Executor) process(ctx context.Context, requiredStage string, body []byt
 	pc := iproto.CloneMessage(lookup.Config)
 	if !envelope.Verify(pc.Token) {
 		return transport.Permanent(errors.New("invalid pipeline data authentication"))
+	}
+	if ordered && (!pc.TargetOrdered || !batch.Windowed || batch.Generation == 0 || stage == "transform" && batch.Origin != envelope.NodeId) {
+		return transport.Permanent(errors.New("invalid target-ordered batch"))
 	}
 	current, err := e.callbacks.Lookup(ctx, envelope.PipelineId, 0)
 	if err != nil {
@@ -134,27 +142,47 @@ func (e *Executor) process(ctx context.Context, requiredStage string, body []byt
 	if batch.Generation == 0 && current.Control.Generation > 0 {
 		return nil
 	}
-	// checkpoint is the mirror of the checkpoint of the pipeline: the one that a barrier has just
-	// brought up to date when the batch belongs to a fenced generation, the node's own otherwise.
+	// A prepared Load and an ordered Transform with a sufficiently recent
+	// mirror can proceed locally. The owner validates their fence again when
+	// selecting the next Load or admitting the Transform output.
 	checkpoint := current.Control
-	if batch.Generation > 0 {
+	if batch.Generation > 0 && !localLoad && (!ordered || !checkpoint.Initialized || checkpoint.Generation < batch.Generation) {
 		barrier, err := e.callbacks.Mirror(ctx, pc, batch.Revision, batch.Generation, batch.Leadership)
 		if err != nil {
 			return err
 		}
-		if barrier.Generation != batch.Generation || barrier.Leadership != batch.Leadership || barrier.Epoch != batch.Epoch {
-			return nil
-		}
 		checkpoint = barrier
 	}
-	journalKey := stageKey(batch, stage)
-	saved, err := e.callbacks.ReadJournal(ctx, journalKey)
+	if batch.Generation > 0 && (checkpoint.Generation != batch.Generation || checkpoint.Leadership != batch.Leadership || checkpoint.Epoch != batch.Epoch) {
+		return nil
+	}
+	if ordered && batch.WindowSequence <= checkpoint.WindowSequence {
+		if batch.WindowSequence == checkpoint.WindowSequence && batch.Id != checkpoint.BatchId {
+			return transport.Permanent(errors.New("ordered batch conflicts with committed sequence"))
+		}
+		return nil
+	}
+	if localLoad {
+		ready, err := e.callbacks.ValidateLoad(ctx, batch)
+		if err != nil || !ready {
+			return err
+		}
+	}
+	journalKey := Key(batch, stage)
+	var orderedTransform *datav1alpha1.DataBatch
+	if ordered && stage == "transform" {
+		orderedTransform = batch
+	}
+	saved, err := e.callbacks.ReadJournal(ctx, journalKey, orderedTransform)
 	if err != nil {
 		return err
 	}
 	if len(saved.Jobs) > 0 {
 		worker.Trace(ctx, batch, stage, "replayed", time.Time{}, 0, nil, nil)
 		return e.finishJobs(ctx, stage, batch, saved.Jobs)
+	}
+	if stage == "load" && ReceiptGCEnabled(current.Config) {
+		e.collectReceipts(ctx, batch.PipelineId)
 	}
 	processor, err := e.processorFor(pc, batch.Revision)
 	if err != nil {
@@ -166,6 +194,7 @@ func (e *Executor) process(ctx context.Context, requiredStage string, body []byt
 	if stage == "load" {
 		e.retire(ctx, processor, checkpoint, batch)
 	}
+	checkLoad := localLoad || stage == "load" && batch.Generation > 0 && (hasAtomicReceipts(pc) || hasAtomicReceipts(current.Config))
 	var output *datav1alpha1.DataBatch
 	permanent, transient := 0, 0
 	transientDeadline := time.Now().Add(transientBudget)
@@ -174,6 +203,13 @@ func (e *Executor) process(ctx context.Context, requiredStage string, body []byt
 		start := time.Now()
 		worker.Trace(ctx, batch, stage, "started", start, attempts, nil, nil)
 		attemptCtx, cancelAttempt := context.WithTimeout(ctx, attemptTimeout)
+		if checkLoad {
+			ready, validationErr := e.callbacks.ValidateLoad(attemptCtx, batch)
+			if validationErr != nil || !ready {
+				cancelAttempt()
+				return validationErr
+			}
+		}
 		switch stage {
 		case "transform":
 			output, metric, err = processor.TransformBatch(attemptCtx, batch)
@@ -236,7 +272,7 @@ func (e *Executor) process(ctx context.Context, requiredStage string, body []byt
 	if stage == "transform" {
 		output.Stage = "load"
 		route := iproto.PipelineDataRoute(batch.PipelineId)
-		if batch.Windowed {
+		if batch.Windowed && !ordered {
 			output.Stage = "ready"
 			route = iproto.NodeRoute(batch.Origin, "prepared")
 		}
@@ -244,7 +280,7 @@ func (e *Executor) process(ctx context.Context, requiredStage string, body []byt
 			return err
 		}
 	} else {
-		control := &runtimev1alpha1.PipelineControl{Id: metav1.NewID(), Kind: "COMMIT", PipelineId: batch.PipelineId, Epoch: batch.Epoch, Generation: batch.Generation, Leadership: batch.Leadership, Position: batch.Position, SourceId: worker.SourceID(pc), BatchId: batch.Id, Initialized: true}
+		control := &runtimev1alpha1.PipelineControl{Id: metav1.NewID(), Kind: "COMMIT", PipelineId: batch.PipelineId, Epoch: batch.Epoch, Generation: batch.Generation, Leadership: batch.Leadership, Position: batch.Position, SourceId: worker.SourceID(pc), BatchId: batch.Id, Initialized: true, WindowSequence: batch.WindowSequence}
 		if err = add(runtimev1alpha1.KindControl, iproto.ControlRoute(batch.PipelineId), control); err != nil {
 			return err
 		}
@@ -261,7 +297,9 @@ func (e *Executor) process(ctx context.Context, requiredStage string, body []byt
 		status = "paused"
 	}
 	saveStarted := time.Now()
-	savedResult, err := e.callbacks.CommitJournal(ctx, journalKey, journal.Record{Jobs: jobs, At: time.Now().UTC()}, worker.Telemetry{Metric: metric, Status: &telemetryv1alpha1.NodeStatus{PipelineId: batch.PipelineId, Stage: stage, Status: status, Position: batch.Position}})
+	record := journal.Record{Jobs: jobs, At: time.Now().UTC()}
+	telemetry := worker.Telemetry{Metric: metric, Status: &telemetryv1alpha1.NodeStatus{PipelineId: batch.PipelineId, Stage: stage, Status: status, Position: batch.Position}}
+	savedResult, err := e.callbacks.CommitJournal(ctx, journalKey, record, telemetry, orderedTransform)
 	if err != nil {
 		worker.Trace(ctx, batch, stage+"_journal", "failed", saveStarted, attempts, nil, err)
 		return err
@@ -279,7 +317,10 @@ func (e *Executor) process(ctx context.Context, requiredStage string, body []byt
 // deadlock a full inbox. The durable stage journal remains the retry authority.
 func (e *Executor) finishJobs(ctx context.Context, stage string, batch *datav1alpha1.DataBatch, jobs []journal.Publication) error {
 	for _, job := range jobs {
-		if stage == "transform" && !batch.Windowed && job.Route == iproto.PipelineDataRoute(batch.PipelineId) {
+		if stage == "transform" && job.Route == iproto.PipelineDataRoute(batch.PipelineId) {
+			if batch.WindowSequence != 0 {
+				continue
+			}
 			if err := e.process(ctx, "load", job.Body); err != nil {
 				return err
 			}
@@ -317,6 +358,7 @@ func sleepContext(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
-func stageKey(batch *datav1alpha1.DataBatch, stage string) string {
+// Key identifies a stage output in the durable journal.
+func Key(batch *datav1alpha1.DataBatch, stage string) string {
 	return fmt.Sprintf("%s/%d/%d/%s/%s", batch.PipelineId, batch.Epoch, batch.Generation, batch.Id, stage)
 }

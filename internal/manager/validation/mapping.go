@@ -43,7 +43,7 @@ func Mapping(snapshot *runtimev1alpha1.Snapshot, value *corev1alpha1.Mapping) er
 		if rule.PullWeight < 0 || rule.PullWeight > 1000 || rule.PushWeight < 0 || rule.PushWeight > 1000 {
 			return errors.New("mapping weights must be between zero and 1000")
 		}
-		if strings.HasPrefix(rule.SourceTable.Name, "xdts_") || strings.HasPrefix(rule.TargetTable.Name, "xdts_") {
+		if strings.HasPrefix(strings.ToLower(rule.SourceTable.Name), "xdts_") || strings.HasPrefix(strings.ToLower(rule.TargetTable.Name), "xdts_") {
 			return errors.New("media name uses reserved xdts prefix")
 		}
 		if _, err := snapshot.ResolvePairScript(rule); err != nil {

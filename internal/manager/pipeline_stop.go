@@ -83,7 +83,7 @@ func (m *Manager) channelStarted(pipeline *corev1alpha1.Pipeline) bool {
 }
 
 func (m *Manager) ensurePipelineStopped(pipeline *corev1alpha1.Pipeline) error {
-	s := iproto.CloneMessage(m.state.Snapshot)
+	s := m.state.Snapshot
 	if err := m.ensureNoHoldingCommand(pipeline); err != nil {
 		return err
 	}
@@ -91,11 +91,22 @@ func (m *Manager) ensurePipelineStopped(pipeline *corev1alpha1.Pipeline) error {
 		return errors.New("pause or stop affected channel before changing source position")
 	}
 	revision, configured := m.latestPipelineConfigurationRevision(pipeline.Id)
-	for _, nodeID := range append(append(append([]string{}, pipeline.SelectNodes...), pipeline.ExtractNodes...), pipeline.LoadNodes...) {
-		for _, node := range s.Nodes {
-			if node.Id == nodeID && (!configured || node.ConfigRevision < revision) {
-				return errors.New("wait for every affected node to acknowledge stopped configuration")
-			}
+	ordered := m.configurationAt(pipeline.Id, revision).GetConfig().GetTargetOrdered()
+	for _, nodeID := range pipelineNodes(pipeline) {
+		index := slices.IndexFunc(s.Nodes, func(node *corev1alpha1.Node) bool { return node.Id == nodeID })
+		if index < 0 || !configured {
+			return errors.New("wait for every affected node to acknowledge stopped configuration")
+		}
+		applied, scoped := m.pipelineConfigurationApplied(s.Nodes[index], pipeline.Id, revision)
+		// A legacy node can acknowledge a revision it cannot drain. Require a
+		// pipeline receipt from the ordered implementation for this archive.
+		if !applied || ordered && !scoped {
+			return errors.New("wait for every affected node to acknowledge stopped configuration")
+		}
+		// A scoped ACK follows this pipeline's local drain. Runtime status
+		// messages travel separately and may still describe the previous run.
+		if scoped {
+			continue
 		}
 		for _, status := range s.Statuses {
 			if status.NodeId == nodeID && status.PipelineId == pipeline.Id && (status.Status == "RUNNING" || status.Status == "STARTING") {

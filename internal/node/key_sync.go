@@ -21,7 +21,8 @@ import (
 // keyRun records the outcome of a key command and the time it held the incremental source.
 type keyRun struct {
 	engine.KeyResult
-	held time.Duration
+	held    time.Duration
+	control *runtimev1alpha1.PipelineControl
 }
 
 // startKeySync runs a key command on this node, which reads the source of the pipeline. The command does not
@@ -70,7 +71,9 @@ func (n *runtimeOwner) startKeySync(ctx context.Context, cmd *runtimev1alpha1.Co
 			finished.Status, finished.Message = "completed", keySyncSummary(cmd, result.KeyResult)+keyHeldSentence(result.held)
 			slog.Info("key command completed", slog.String("command_id", cmd.Id), slog.String("pipeline_id", cmd.PipelineId), slog.String("action", cmd.Action), slog.Uint64("keys", result.Keys), slog.Uint64("rows", result.Rows), slog.Uint64("missing", result.Missing), slog.Duration("held", result.held))
 		}
-		n.submit(ctx, requestMessage{kind: "command-complete", command: finished})
+		_ = retryReceiptJobCompletion(ctx, func() error {
+			return n.submit(ctx, requestMessage{kind: "command-complete", command: finished, control: result.control}).err
+		})
 	})
 }
 
@@ -116,10 +119,11 @@ func (n *runtimeOwner) runKeySync(ctx context.Context, cmd *runtimev1alpha1.Comm
 	}
 	defer processor.Close()
 	body := func(runCtx context.Context, publisher transport.Lease) error {
-		control, err := n.claimFullSync(runCtx, pc, revision, publisher)
+		control, err := n.claimFullSync(runCtx, pc, revision, publisher, 0, false)
 		if err != nil {
 			return err
 		}
+		run.control = control
 		request := engine.KeyRequest{Schema: cmd.Schema, Table: cmd.Table, Columns: cmd.KeyColumns, Delete: cmd.Action == "delete-keys", Live: live}
 		for _, key := range cmd.Keys {
 			request.Keys = append(request.Keys, key.GetValues())
@@ -152,7 +156,8 @@ func (n *runtimeOwner) runKeySync(ctx context.Context, cmd *runtimev1alpha1.Comm
 		return body(leaseCtx, nil)
 	}
 	if !live {
-		return run, leased(ctx)
+		err := leased(ctx)
+		return run, err
 	}
 
 	// The source is asked before the stream is held up, so that a command that cannot run does not cost it.

@@ -49,6 +49,10 @@ message DataBatch {
   bool windowed = 14;
   string full_sync_id = 15;
   google.protobuf.Timestamp enqueued_at = 16;
+  // A nonzero sequence selects target-ordered SETL for this fenced run.
+  uint64 window_sequence = 17;
+  // Receipt retention generation of an immutable segmented snapshot batch.
+  uint64 snapshot_generation = 18;
 }
 
 message FileEvent {

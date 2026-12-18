@@ -103,6 +103,12 @@ func (n *runtimeOwner) validateCheckpointRecord(record checkpointRecord, pc *run
 	if !exists || c.SourceId != workermodel.SourceID(authority) {
 		return errors.New("unknown retained checkpoint configuration")
 	}
+	if c.WindowSequence != 0 && (!authority.TargetOrdered || c.Kind == "CLAIM" || !metav1.ValidID(c.BatchId)) {
+		return errors.New("invalid retained ordered checkpoint")
+	}
+	if c.SnapshotGeneration > c.Generation || c.Kind == "COMMIT" && c.SnapshotGeneration != 0 {
+		return errors.New("invalid retained snapshot receipt generation")
+	}
 	assigned := authority.Pipeline.SelectNodes
 	if c.Kind == "COMMIT" {
 		assigned = authority.Pipeline.LoadNodes
@@ -206,7 +212,10 @@ func (n *runtimeOwner) restoreCheckpoint(request requestMessage) responseMessage
 				base, sender = fileinventory.CopyControl(c), record.envelope.NodeId
 				continue
 			}
-			order, err := compareCheckpointPositions(c.Position, base.Position)
+			if c.SnapshotGeneration != base.SnapshotGeneration {
+				return responseMessage{err: errors.New("conflicting retained snapshot receipt generation")}
+			}
+			order, err := compareCheckpointProgress(c, base)
 			if err != nil {
 				return responseMessage{err: err}
 			}
@@ -222,7 +231,7 @@ func (n *runtimeOwner) restoreCheckpoint(request requestMessage) responseMessage
 		}
 		var positionErr error
 		sort.SliceStable(group.commits, func(i, j int) bool {
-			order, err := compareCheckpointPositions(group.commits[i].control.Position, group.commits[j].control.Position)
+			order, err := compareCheckpointProgress(group.commits[i].control, group.commits[j].control)
 			if err != nil {
 				positionErr = err
 			}
@@ -233,24 +242,28 @@ func (n *runtimeOwner) restoreCheckpoint(request requestMessage) responseMessage
 		}
 		for _, record := range group.commits {
 			c := iproto.CloneMessage(record.control)
-			order, err := compareCheckpointPositions(c.Position, base.Position)
+			order, err := compareCheckpointProgress(c, base)
 			if err != nil {
 				return responseMessage{err: err}
 			}
 			if order <= 0 {
 				continue
 			}
+			if c.WindowSequence != 0 && c.WindowSequence-base.WindowSequence != 1 {
+				return responseMessage{err: errors.New("retained ordered commit has an uncommitted predecessor")}
+			}
 			base, err = fileinventory.Apply(base, c.FileChanges)
 			if err != nil {
 				return responseMessage{err: err}
 			}
 			base.Position, base.BatchId = iproto.CloneMessage(c.Position), c.BatchId
+			base.WindowSequence = c.WindowSequence
 		}
 		if !best.Initialized {
 			best, bestSender = iproto.CloneMessage(base), sender
 			continue
 		}
-		order, err := compareCheckpointPositions(base.Position, best.Position)
+		order, err := compareCheckpointProgress(base, best)
 		if err != nil {
 			return responseMessage{err: err}
 		}
@@ -283,7 +296,12 @@ func (n *runtimeOwner) restoreCheckpoint(request requestMessage) responseMessage
 	// recovery must never make its old leadership live again. Keep the local
 	// fencing identity until the lease holder publishes a fresh greater claim.
 	if current.Initialized && best.Generation < current.Generation {
+		if current.WindowSequence != 0 {
+			return responseMessage{err: errors.New("retained checkpoint from an older generation exceeds ordered progress")}
+		}
 		best.Generation, best.Leadership = current.Generation, current.Leadership
+		best.WindowSequence = current.WindowSequence
+		best.SnapshotGeneration = current.SnapshotGeneration
 		best.Id, best.Kind, bestSender = current.Id, current.Kind, n.config.GetId()
 	}
 	// No source read starts until the selected full checkpoint and window
@@ -313,7 +331,7 @@ func (n *runtimeOwner) restoreCheckpoint(request requestMessage) responseMessage
 	// final barrier. After validating the entire history, an unchanged, already
 	// durable control needs no rewrite of that pipeline's large pending batch.
 	// Reconciliation and any authority change still pass through save below.
-	if !foreign && len(waits) == 0 && len(n.state.Windows[request.pipeline]) == 0 &&
+	if pruned := n.reconcileOrderedReady(best); !pruned && !foreign && len(waits) == 0 && len(n.state.Windows[request.pipeline]) == 0 &&
 		proto.Equal(n.state.Controls[request.pipeline], best) && proto.Equal(n.state.Positions[request.pipeline], best.Position) &&
 		proto.Equal(n.persisted.Controls[request.pipeline], current) && proto.Equal(n.persisted.Positions[request.pipeline], best.Position) {
 		return responseMessage{control: fileinventory.CopyControl(best), generationFloor: floor}
@@ -375,6 +393,10 @@ func (n *runtimeOwner) restoreCheckpoint(request requestMessage) responseMessage
 // initial/rotate batches can share a GTID with the last committed batch; that
 // does not prove they reached Load. A strictly newer position covers its prefix.
 func checkpointCoversBatch(control *runtimev1alpha1.PipelineControl, batch *datav1alpha1.DataBatch) bool {
+	if batch.WindowSequence != 0 && batch.Generation == control.Generation && batch.Leadership == control.Leadership {
+		return batch.FullSyncId == "" && batch.Epoch == control.Epoch &&
+			(batch.WindowSequence < control.WindowSequence || batch.WindowSequence == control.WindowSequence && control.BatchId == batch.Id)
+	}
 	return batch.FullSyncId == "" && batch.Epoch == control.Epoch &&
 		(control.BatchId == batch.Id || positionAtLeast(control.Position, batch.Position) && !positionAtLeast(batch.Position, control.Position))
 }
@@ -433,6 +455,26 @@ func checkpointRecords(bodies [][]byte, pc *runtimev1alpha1.PipelineConfig, revi
 		return records[i].envelope.Id < records[j].envelope.Id
 	})
 	return records, stale, nil
+}
+
+func compareCheckpointProgress(a, b *runtimev1alpha1.PipelineControl) (int, error) {
+	order, err := compareCheckpointPositions(a.Position, b.Position)
+	if err != nil || a.Generation != b.Generation || a.Leadership != b.Leadership {
+		return order, err
+	}
+	if a.WindowSequence == b.WindowSequence {
+		if a.WindowSequence != 0 && (order != 0 || a.BatchId != b.BatchId || !a.Position.Equal(b.Position)) {
+			return 0, errors.New("conflicting retained ordered checkpoint sequence")
+		}
+		return order, nil
+	}
+	if a.WindowSequence > b.WindowSequence && order >= 0 {
+		return 1, nil
+	}
+	if a.WindowSequence < b.WindowSequence && order <= 0 {
+		return -1, nil
+	}
+	return 0, errors.New("ordered checkpoint sequence conflicts with the binlog position")
 }
 
 func compareCheckpointPositions(a, b *corev1alpha1.Position) (int, error) {

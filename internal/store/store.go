@@ -1,6 +1,8 @@
 // Package store persists independently owned runtime snapshots.
 package store
 
+import "context"
+
 // Interface persists independently owned runtime snapshots.
 // Implementations must not retain mutable references to saved values.
 type Interface interface {
@@ -21,4 +23,9 @@ type Item struct {
 // snapshots atomically. Callers fall back to a single inline snapshot otherwise.
 type Transactor interface {
 	Apply(items []Item) error
+}
+
+// KeyRangeLister returns up to limit keys in lexical order in [start, end).
+type KeyRangeLister interface {
+	KeysInRange(ctx context.Context, start, end string, limit int) ([]string, error)
 }

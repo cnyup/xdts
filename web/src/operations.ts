@@ -44,6 +44,7 @@ export interface PipelineView {
   samples: Partial<Record<Dimension, Sample>>
   sync?: Command
   statuses: NodeStatus[]
+  configuration: NodeStatus[]
   alarms: number
 }
 
@@ -60,6 +61,7 @@ export function pipelineViews(snapshot: Snapshot) {
       state: 'WAITING',
       message: '',
       statuses: [],
+      configuration: [],
       alarms: 0,
     })
   }
@@ -77,14 +79,21 @@ export function pipelineViews(snapshot: Snapshot) {
   }
   for (const status of snapshot.statuses) {
     const row = views.get(status.pipeline_id)
-    if (row && (status.epoch ?? 0) === (row.pipeline.parameters.position_epoch ?? 0)) row.statuses.push(status)
+    if (!row) continue
+    if (status.stage === 'CONFIGURATION') row.configuration.push(status)
+    else if ((status.epoch ?? 0) === (row.pipeline.parameters.position_epoch ?? 0)) row.statuses.push(status)
   }
   for (const row of views.values()) {
-    const { channel, sync, statuses, pipeline } = row
+    const { channel, sync, statuses, pipeline, configuration } = row
     const endpoints = [...(pipeline.select_nodes ?? []), ...(pipeline.load_nodes ?? [])]
     const failed = statuses.find((s) => ['ERROR', 'FAILED'].includes(s.status.toUpperCase()))
+    const pending = configuration.find((status) => status.status === 'BLOCKED')
+      ?? configuration.find((status) => status.status === 'DRAINING')
     if (sync && activeCommand(sync)) row.state = 'FULL_SYNC'
-    else if (channel?.status === 'STOP') row.state = 'STOP'
+    else if (pending) {
+      row.state = pending.status
+      row.message = pending.message
+    } else if (channel?.status === 'STOP') row.state = 'STOP'
     else if (failed) {
       row.state = 'ERROR'
       row.message = failed.message
@@ -106,4 +115,4 @@ export function pipelineViews(snapshot: Snapshot) {
   return views
 }
 
-export const needsAttention = (row: PipelineView) => row.alarms > 0 || ['ERROR', 'OFFLINE'].includes(row.state)
+export const needsAttention = (row: PipelineView) => row.alarms > 0 || ['BLOCKED', 'ERROR', 'OFFLINE'].includes(row.state)

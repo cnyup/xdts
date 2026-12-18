@@ -35,14 +35,24 @@ type Config struct {
 	Factory func(*runtimev1alpha1.PipelineConfig) (Processor, error)
 }
 
+// ReceiptCheckpoint is a durable view of the target's collection authority.
+type ReceiptCheckpoint struct {
+	Config     *runtimev1alpha1.PipelineConfig
+	Revision   uint64
+	Control    *runtimev1alpha1.PipelineControl
+	Completion *runtimev1alpha1.PipelineControl
+}
+
 // Callbacks exchange independent values with the node's runtime owner.
 // Lookup and journal calls retain the owner's bounded request context.
 type Callbacks struct {
-	Lookup        func(context.Context, string, uint64) (worker.View, error)
-	Mirror        func(context.Context, *runtimev1alpha1.PipelineConfig, uint64, uint64, string) (*runtimev1alpha1.PipelineControl, error)
-	ReadJournal   func(context.Context, string) (journal.Record, error)
-	CommitJournal func(context.Context, string, journal.Record, worker.Telemetry) (journal.Record, error)
-	ReportFailure func(context.Context, string, string, error, worker.Failure)
+	Lookup            func(context.Context, string, uint64) (worker.View, error)
+	Mirror            func(context.Context, *runtimev1alpha1.PipelineConfig, uint64, uint64, string) (*runtimev1alpha1.PipelineControl, error)
+	ReceiptCheckpoint func(context.Context, string) (ReceiptCheckpoint, error)
+	ReadJournal       func(context.Context, string, *datav1alpha1.DataBatch) (journal.Record, error)
+	CommitJournal     func(context.Context, string, journal.Record, worker.Telemetry, *datav1alpha1.DataBatch) (journal.Record, error)
+	ValidateLoad      func(context.Context, *datav1alpha1.DataBatch) (bool, error)
+	ReportFailure     func(context.Context, string, string, error, worker.Failure)
 }
 
 // Executor binds immutable dependencies and an optional subscription worker.
@@ -57,7 +67,7 @@ type Executor struct {
 
 // New validates the callback boundary and binds independently owned execution.
 func New(config Config, callbacks Callbacks, encoder *publication.Encoder, sender *publication.Sender) (*Executor, error) {
-	if !metav1.ValidID(config.NodeID) || callbacks.Lookup == nil || callbacks.Mirror == nil || callbacks.ReadJournal == nil || callbacks.CommitJournal == nil || callbacks.ReportFailure == nil || encoder == nil || sender == nil {
+	if !metav1.ValidID(config.NodeID) || callbacks.Lookup == nil || callbacks.Mirror == nil || callbacks.ReadJournal == nil || callbacks.CommitJournal == nil || callbacks.ValidateLoad == nil || callbacks.ReportFailure == nil || encoder == nil || sender == nil {
 		return nil, errors.New("stage execution dependencies are required")
 	}
 	if config.Factory == nil {

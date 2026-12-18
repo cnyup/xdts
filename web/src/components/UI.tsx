@@ -17,12 +17,13 @@ export function Badge({ value = 'WAITING' }: { value: string }) {
     'SUCCEEDED',
     'COMPLETED',
     'ACKED',
+    'APPLIED',
     'RECOVERED',
   ].includes(value.toUpperCase())
     ? 'success'
-    : ['DIFFERENT', 'FATAL', 'ERROR', 'FAILED', 'OFFLINE', 'ALARMING'].includes(value.toUpperCase())
+    : ['DIFFERENT', 'FATAL', 'ERROR', 'FAILED', 'OFFLINE', 'ALARMING', 'BLOCKED'].includes(value.toUpperCase())
       ? 'danger'
-      : ['PAUSED', 'REPAIRING', 'INCOMPLETE', 'PAUSE', 'PENDING', 'SENT', 'WARN'].includes(value.toUpperCase())
+      : ['PAUSED', 'REPAIRING', 'INCOMPLETE', 'PAUSE', 'PENDING', 'SENT', 'WARN', 'APPLYING', 'DRAINING'].includes(value.toUpperCase())
         ? 'warning'
         : 'neutral'
   return (

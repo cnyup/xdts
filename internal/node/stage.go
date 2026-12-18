@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	"xdts.io/mysql/internal/iproto"
 	"xdts.io/mysql/internal/node/stage"
@@ -24,7 +25,7 @@ func (n *runtimeOwner) handleStageRequest(_ context.Context, request requestMess
 				request.respond(responseMessage{stageRecord: existing, err: lookupErr})
 				return true
 			}
-			if saved, handled, commitErr := n.commitStageWithTelemetry(request); handled {
+			if saved, handled, commitErr := n.commitStageWithTelemetry(request, nil); handled {
 				request.respond(responseMessage{stageRecord: saved, err: commitErr})
 				return true
 			}
@@ -36,7 +37,7 @@ func (n *runtimeOwner) handleStageRequest(_ context.Context, request requestMess
 		request.respond(responseMessage{stageRecord: record, err: err})
 		return true
 	default:
-		return false
+		return n.handleOrderedLoadRequest(request)
 	}
 }
 
@@ -51,9 +52,12 @@ func (n *runtimeOwner) startPipelineQueue(ctx context.Context, pc *runtimev1alph
 	queue := "pipeline." + id
 	subCtx, cancel := context.WithCancel(ctx)
 	var stages []*stage.Executor
-	bind := func(requiredStage string) transport.Delivery {
+	newWorker := func() *stage.Executor {
 		executor := n.stages.NewWorker()
 		stages = append(stages, executor)
+		return executor
+	}
+	bind := func(executor *stage.Executor, requiredStage string) transport.Delivery {
 		return func(ctx context.Context, body []byte) error {
 			return acceptedDurably(ctx, n.store, executor.Process(ctx, requiredStage, body))
 		}
@@ -65,12 +69,13 @@ func (n *runtimeOwner) startPipelineQueue(ctx context.Context, pc *runtimev1alph
 			}
 		}
 	}
-	serial := bind("")
+	loader := newWorker()
+	serial := bind(loader, "")
 	var err error
 	if bus, ok := n.bus.(transport.PipelineSubscriber); ok && pc.Pipeline.Parameters.Parallelism > 1 {
 		transforms := make([]transport.Delivery, pc.Pipeline.Parameters.Parallelism)
 		for i := range transforms {
-			transforms[i] = bind("transform")
+			transforms[i] = bind(newWorker(), "transform")
 		}
 		err = bus.SubscribePipeline(subCtx, id, serial, transforms)
 	} else {
@@ -87,11 +92,40 @@ func (n *runtimeOwner) startPipelineQueue(ctx context.Context, pc *runtimev1alph
 		subscriptionDone = bus.SubscriptionDone(queue)
 	}
 	n.workers[key] = worker{cancel: cancel, done: done}
+	var orderedDone <-chan struct{}
+	if pc.TargetOrdered || len(n.state.OrderedReady[id]) > 0 {
+		if n.orderedLoadWake == nil {
+			n.orderedLoadWake = make(map[string]chan struct{})
+		}
+		wake := make(chan struct{}, 1)
+		n.orderedLoadWake[id] = wake
+		done := make(chan struct{})
+		orderedDone = done
+		n.wg.Go(func() {
+			defer close(done)
+			n.runOrderedLoad(subCtx, id, wake, bind(loader, "ordered-load"))
+		})
+	}
 	n.wg.Go(func() {
 		defer close(done)
-		<-subCtx.Done()
+		if stage.ReceiptGCEnabled(pc) {
+			ticker := time.NewTicker(stage.ReceiptGCIdlePoll)
+			defer ticker.Stop()
+			for subCtx.Err() == nil {
+				select {
+				case <-subCtx.Done():
+				case <-ticker.C:
+					loader.MaintainReceipts(subCtx, id)
+				}
+			}
+		} else {
+			<-subCtx.Done()
+		}
 		if subscriptionDone != nil {
 			<-subscriptionDone
+		}
+		if orderedDone != nil {
+			<-orderedDone
 		}
 		closeStages()
 	})

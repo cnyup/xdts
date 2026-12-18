@@ -30,7 +30,7 @@ func (e *Engine) RunSource(ctx context.Context, start *corev1alpha1.Position, em
 	return e.RunSourceWithPending(ctx, start, &datav1alpha1.DataBatch{}, func(_ context.Context, batch *datav1alpha1.DataBatch) error { return emit(batch) })
 }
 
-func (e *Engine) runSource(ctx context.Context, start *corev1alpha1.Position, emit func(*datav1alpha1.DataBatch) error) error {
+func (e *Engine) runSource(ctx context.Context, start *corev1alpha1.Position, bound *replayWindow, emit func(*datav1alpha1.DataBatch) error) error {
 	start = iproto.CloneMessage(start)
 	if len(e.config.Pairs) == 0 {
 		return errors.New("pipeline has no pairs")
@@ -73,6 +73,15 @@ func (e *Engine) runSource(ctx context.Context, start *corev1alpha1.Position, em
 			return errors.New("BINLOG_PURGED: repeat full sync before resuming")
 		}
 	}
+	if bound != nil {
+		var reachable bool
+		if err = db.QueryRowContext(ctx, "SELECT GTID_SUBSET(?,@@global.gtid_executed)", bound.high.String()).Scan(&reachable); err != nil {
+			return newDatabaseOperationError("cannot check full sync replay high water mark", err)
+		}
+		if !reachable {
+			return permanentError("SOURCE_GTID_GAP: source lacks the recorded full sync high water mark")
+		}
+	}
 	if e.replayHigh != "" && image != "FULL" {
 		return permanentError(errReplayWindowImage.Error())
 	}
@@ -87,9 +96,11 @@ func (e *Engine) runSource(ctx context.Context, start *corev1alpha1.Position, em
 	if serverID == 0 {
 		return errors.New("mysql replication server id must be configured")
 	}
-	initialID := sha256.Sum256([]byte(e.config.Pipeline.Id + "/initial/" + start.File + "/" + strconv.FormatUint(uint64(start.Offset), 10) + "/" + start.Gtid))
-	if err = emit(&datav1alpha1.DataBatch{Id: hex.EncodeToString(initialID[:]), PipelineId: e.config.Pipeline.Id, Position: start, At: metav1.Timestamp(time.Now().UTC())}); err != nil {
-		return err
+	if bound == nil {
+		initialID := sha256.Sum256([]byte(e.config.Pipeline.Id + "/initial/" + start.File + "/" + strconv.FormatUint(uint64(start.Offset), 10) + "/" + start.Gtid))
+		if err = emit(&datav1alpha1.DataBatch{Id: hex.EncodeToString(initialID[:]), PipelineId: e.config.Pipeline.Id, Position: start, At: metav1.Timestamp(time.Now().UTC())}); err != nil {
+			return err
+		}
 	}
 	syncCfg, err := newBinlogSyncerConfig(source, serverID)
 	if err != nil {
@@ -110,15 +121,25 @@ func (e *Engine) runSource(ctx context.Context, start *corev1alpha1.Position, em
 	if err != nil {
 		return newDatabaseOperationError("source binlog subscription failed", err)
 	}
-	return e.readBinlog(ctx, source, start, stream, emit)
+	err = e.readBinlog(ctx, source, start, stream, bound, emit)
+	if errors.Is(err, errBinlogBoundReached) {
+		return nil
+	}
+	return err
 }
 
 // idleCheckpointInterval bounds the delay for position-only batches. Coalescing these commits
 // reduces journal and report traffic without delaying row batches.
 const idleCheckpointInterval = 5 * time.Second
 
+var errBinlogBoundReached = errors.New("bounded binlog position reached")
+
+type binlogEventReader interface {
+	GetEvent(context.Context) (*replication.BinlogEvent, error)
+}
+
 // readBinlog groups committed source transactions into batches.
-func (e *Engine) readBinlog(ctx context.Context, source *corev1alpha1.DataSource, start *corev1alpha1.Position, stream *replication.BinlogStreamer, emit func(*datav1alpha1.DataBatch) error) error {
+func (e *Engine) readBinlog(ctx context.Context, source *corev1alpha1.DataSource, start *corev1alpha1.Position, stream binlogEventReader, bound *replayWindow, emit func(*datav1alpha1.DataBatch) error) error {
 	replay, err := newReplayWindow(e.replayHigh, start.Gtid)
 	if err != nil {
 		return err
@@ -130,6 +151,8 @@ func (e *Engine) readBinlog(ctx context.Context, source *corev1alpha1.DataSource
 	// transactionStart is where the open transaction began, if it began with a BEGIN.
 	var transactionStart *corev1alpha1.Position
 	var transactionGTID string
+	var transactionOrigin *receiptOrigin
+	receiptSchema := source.GetProperties()[database.AtomicReceiptSchemaProperty]
 	var commitTime time.Time
 	metadata := make(map[string]tableMetadata)
 
@@ -182,7 +205,7 @@ func (e *Engine) readBinlog(ctx context.Context, source *corev1alpha1.DataSource
 		replay.advance(position.Gtid)
 		transactionSum := sha256.Sum256([]byte(e.config.Pipeline.Id + "/" + source.Id + "/" + position.File + "/" + strconv.FormatUint(uint64(position.Offset), 10) + "/" + position.Gtid))
 		transactionID := transactionIdentity(e.config.Pipeline.Id, source.Id, transactionGTID, hex.EncodeToString(transactionSum[:]))
-		selected, routeErr := e.routeTransaction(ctx, events, source.Id, transactionGTID, transactionID, commitTime)
+		selected, routeErr := e.routeTransaction(ctx, events, source.Id, transactionGTID, transactionID, commitTime, transactionOrigin)
 		if routeErr != nil {
 			return routeErr
 		}
@@ -206,7 +229,23 @@ func (e *Engine) readBinlog(ctx context.Context, source *corev1alpha1.DataSource
 		transactionBytes = 0
 		transactionStart = nil
 		transactionGTID = ""
+		transactionOrigin = nil
 		commitTime = time.Time{}
+		if bound != nil {
+			bound.advance(position.Gtid)
+			if !bound.active() {
+				if err := emitCommitted(); err != nil {
+					return err
+				}
+				return errBinlogBoundReached
+			}
+			// A replayed transaction keeps its batch ID when a reader resumes
+			// after a lost receipt, independent of pacing or later transactions.
+			if len(committed) > 0 {
+				return emitCommitted()
+			}
+			return nil
+		}
 		if ddl || committedBytes >= inlineBatchTarget || len(committed) >= batchSize || batchSize == 1 && (len(committed) > 0 || time.Since(lastCheckpoint) >= idleCheckpointInterval) {
 			return emitCommitted()
 		}
@@ -252,7 +291,7 @@ func (e *Engine) readBinlog(ctx context.Context, source *corev1alpha1.DataSource
 		}
 		switch data := event.Event.(type) {
 		case *replication.GTIDEvent, *replication.GtidTaggedLogEvent:
-			if inTransaction || len(events) > 0 {
+			if inTransaction || len(events) > 0 || transactionOrigin != nil {
 				return errors.New("GTID encountered before previous transaction committed")
 			}
 			transactionGTID = ""
@@ -293,7 +332,7 @@ func (e *Engine) readBinlog(ctx context.Context, source *corev1alpha1.DataSource
 				// A transaction does not begin inside another. Rows that are still held mean
 				// the previous one ended with neither a COMMIT nor a ROLLBACK, and which of
 				// the two it was is not known: writing them or dropping them would be a guess.
-				if len(events) > 0 {
+				if len(events) > 0 || transactionOrigin != nil {
 					return errors.New("binlog transaction began before the previous one ended")
 				}
 				inTransaction = true
@@ -332,7 +371,7 @@ func (e *Engine) readBinlog(ctx context.Context, source *corev1alpha1.DataSource
 			}
 			if isDDL {
 				inTransaction = false
-				if len(events) > 0 {
+				if len(events) > 0 || transactionOrigin != nil {
 					return errors.New("ddl encountered before transaction commit")
 				}
 				metadata = make(map[string]tableMetadata)
@@ -353,10 +392,27 @@ func (e *Engine) readBinlog(ctx context.Context, source *corev1alpha1.DataSource
 				}
 				continue
 			}
+			if bound != nil && !inTransaction && data.GSet != nil && transactionGTID != "" {
+				// Statement events outside a transaction can end a GTID even
+				// when they carry no mapped rows or recognized table DDL.
+				if err = flush(); err != nil {
+					return err
+				}
+			}
 		case *replication.RowsEvent:
 			inTransaction = true
 			schema, table := string(data.Table.Schema), string(data.Table.Table)
-			if strings.HasPrefix(table, "xdts_") {
+			if receiptSchema != "" && schema == receiptSchema && table == loadReceiptTable && isReceiptInsert(event.Header.EventType) {
+				if transactionOrigin != nil {
+					return errMultipleReceiptOrigins
+				}
+				transactionOrigin, err = decodeReceiptOrigin(data, source.Id)
+				if err != nil {
+					return err
+				}
+				continue
+			}
+			if strings.HasPrefix(strings.ToLower(table), "xdts_") {
 				continue
 			}
 			pair, selectErr := e.sourcePair(schema, table)

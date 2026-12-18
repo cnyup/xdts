@@ -156,6 +156,125 @@ func TestWindowRecoversAndLoadsOnlyCommittedPrefix(t *testing.T) {
 	}
 }
 
+func TestTargetOrderedWindowRecoversCommitSequence(t *testing.T) {
+	db := testStorage(t)
+	restore := func() *runtimeOwner {
+		t.Helper()
+		n, err := newRuntimeOwner(bootstrap(), db, &testBus{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	n := restore()
+	pc := pipelineConfig()
+	pc.TargetOrdered = true
+	const pipeline = "orders"
+	pos := &core.Position{File: "bin.000001", Offset: 4}
+	control := &runtime.PipelineControl{PipelineId: pipeline, Generation: 1, Leadership: "leader", SourceId: "src", Initialized: true, Position: pos}
+	n.state.Config = &runtime.RuntimeConfig{NodeId: "source", Revision: 1, Pipelines: []*runtime.PipelineConfig{pc}}
+	n.state.Controls[pipeline] = control.DeepCopy()
+	admit := func(id, stage, kind string) {
+		t.Helper()
+		batch := &data.DataBatch{Id: id, Stage: stage, PipelineId: pipeline, Position: pos}
+		result := n.startWindowBatch(requestMessage{kind: kind, batch: batch, revision: 1, control: control, reply: make(chan responseMessage, 1)}.owned())
+		if result.err != nil {
+			t.Fatal(result.err)
+		}
+	}
+	commit := func(id string, sequence uint64) error {
+		t.Helper()
+		c := control.DeepCopy()
+		c.Kind, c.Id, c.BatchId, c.WindowSequence = "COMMIT", "ack-"+id, id, sequence
+		env, err := runtime.NewEnvelope(runtime.KindControl, "target", pipeline, 1, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = env.Sign(pc.Token); err != nil {
+			t.Fatal(err)
+		}
+		return n.handleControlEnvelope(t.Context(), env)
+	}
+	admit("first", "extract", "window-reserve")
+	admit("second", "extract", "window-reserve")
+	admit("second", "transform", "window-outbound")
+	admit("first", "transform", "window-outbound")
+	n = restore()
+	for i, entry := range n.state.Windows[pipeline] {
+		if entry.Batch.WindowSequence != uint64(i+1) || entry.Loading || len(entry.Prepared) != 0 {
+			t.Fatalf("unexpected source window entry %+v", entry)
+		}
+	}
+	if err := commit("second", 2); err == nil {
+		t.Fatal("accepted a commit with an uncommitted predecessor")
+	}
+	if err := commit("first", 1); err != nil {
+		t.Fatal(err)
+	}
+	n = restore()
+	if current := n.state.Controls[pipeline]; current.WindowSequence != 1 || !current.Position.Equal(pos) {
+		t.Fatalf("first commit at the unchanged position was not durable: %v", current)
+	}
+	if err := commit("second", 1); !transport.IsPermanent(err) {
+		t.Fatalf("conflicting commit for sequence 1: %v", err)
+	}
+	if err := commit("second", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := commit("first", 1); err != nil {
+		t.Fatal(err)
+	}
+	n = restore()
+	if current := n.state.Controls[pipeline]; current.WindowSequence != 2 || current.BatchId != "second" || len(n.state.Windows[pipeline]) != 0 {
+		t.Fatalf("committed prefix was not recovered: %v", current)
+	}
+	admit("third", "extract", "window-reserve")
+	if seq := n.state.Windows[pipeline][0].Batch.WindowSequence; seq != 3 {
+		t.Fatalf("next sequence = %d, want 3", seq)
+	}
+}
+
+func TestRetainedTargetOrderedCheckpointUsesSequenceAtEqualPositions(t *testing.T) {
+	n, err := newRuntimeOwner(bootstrap(), testStorage(t), &testBus{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc := pipelineConfig()
+	pc.TargetOrdered = true
+	const pipeline = "orders"
+	n.state.Config = &runtime.RuntimeConfig{NodeId: "source", Revision: 1, Pipelines: []*runtime.PipelineConfig{pc}}
+	position := &core.Position{File: "bin.000001", Offset: 4}
+	message := func(sender, kind, batchID string, sequence uint64) []byte {
+		t.Helper()
+		c := &runtime.PipelineControl{Id: "checkpoint-" + batchID, Kind: kind, PipelineId: pipeline, Generation: 1,
+			Leadership: "leader", SourceId: "src", Initialized: true, Position: position, BatchId: batchID, WindowSequence: sequence}
+		env, err := runtime.NewEnvelope(runtime.KindControl, sender, pipeline, 1, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = env.Sign(pc.Token); err != nil {
+			t.Fatal(err)
+		}
+		body, err := env.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	claim := message("source", "CLAIM", "", 0)
+	first := message("target", "COMMIT", "z-first", 1)
+	second := message("target", "COMMIT", "a-second", 2)
+	request := requestMessage{pipeline: pipeline, revision: 1, checkpointBodies: [][]byte{second, claim}}
+	if result := n.restoreCheckpoint(request); result.err == nil || n.state.Controls[pipeline].GetInitialized() {
+		t.Fatal("retained history advanced across an uncommitted sequence")
+	}
+	request.checkpointBodies = append(request.checkpointBodies, first)
+	result := n.restoreCheckpoint(request)
+	if result.err != nil || result.control.GetWindowSequence() != 2 || result.control.GetBatchId() != "a-second" {
+		t.Fatalf("unexpected retained checkpoint: %v, %v", result.control, result.err)
+	}
+}
+
 func TestNodeRunJoinsStartupAndShutdown(t *testing.T) {
 	for _, block := range []bool{true, false} {
 		t.Run(map[bool]string{true: "blocked", false: "ready"}[block], func(t *testing.T) {

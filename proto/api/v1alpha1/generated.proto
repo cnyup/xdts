@@ -318,6 +318,7 @@ message CommandSpec {
   Position position = 7;
   repeated string keyColumns = 8 [(omit_empty) = true];
   repeated KeyTuple keys = 9 [(omit_empty) = true];
+  string fullSyncCompletion = 10 [(omit_empty) = true];
 }
 
 // KeyTuple holds the values of one key, in the order of the key columns of the command.
@@ -426,6 +427,10 @@ message FullSyncProgress {
   uint64 totalBatches = 6;
   uint64 completedBatches = 7;
   uint64 estimatedRows = 8;
+  string replayGoal = 9 [(omit_empty) = true];
+  Position replayRead = 10 [(omit_empty) = true];
+  Position replayApplied = 11 [(omit_empty) = true];
+  string blockingBatchId = 12 [(omit_empty) = true];
 }
 
 // TableMetadata identifies a table by schema and name.

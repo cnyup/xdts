@@ -9,6 +9,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"xdts.io/mysql/internal/iproto"
 	"xdts.io/mysql/internal/transport"
 	metav1 "xdts.io/mysql/proto/meta/v1"
 	runtimev1alpha1 "xdts.io/mysql/proto/runtime/v1alpha1"
@@ -30,7 +31,7 @@ func (p Principal) validateControl(pipeline string, body []byte, baseline bool) 
 		return "", errInvalid
 	}
 	switch control.Kind {
-	case "CLAIM", "STATE":
+	case "CLAIM", "STATE", iproto.ControlReceiptJobDone:
 		if !slices.Contains(p.SelectPipelines, pipeline) {
 			return "", errForbidden
 		}
@@ -209,9 +210,15 @@ func (c *Coordinator) controls(tx *gorm.DB, now int64, p Principal, r coordinate
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		if len(reader.SeedBody) > 0 && (!known || cursor < reader.SeedThrough) {
-			out.Records = append(out.Records, controlRecord{Sequence: reader.SeedThrough, Pipeline: pipeline, Body: reader.SeedBody})
-			cursor = reader.SeedThrough
+		seedThrough, seedBody := reader.SeedThrough, reader.SeedBody
+		// A saved cursor and its seed can both predate the retained journal.
+		// Use the compacted checkpoint when the seed cannot bridge that gap.
+		if max(cursor, seedThrough) < baseline.Floor {
+			seedThrough, seedBody = baseline.Through, baseline.Body
+		}
+		if len(seedBody) > 0 && (!known || cursor < seedThrough) {
+			out.Records = append(out.Records, controlRecord{Sequence: seedThrough, Pipeline: pipeline, Body: seedBody})
+			cursor = seedThrough
 		}
 		var rows []journalRow
 		if err := tx.Where("pipeline = ? AND sequence > ?", pipeline, cursor).Order("sequence").Limit(32).Find(&rows).Error; err != nil {

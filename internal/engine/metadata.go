@@ -133,7 +133,7 @@ func (e *Engine) validateLoadBatch(batch *datav1alpha1.DataBatch) error {
 		if !e.mappings[pair.Pair.Id].MatchesTarget(event.Schema, event.Table) {
 			return errors.New("load event target does not match configured media")
 		}
-		if strings.HasPrefix(event.Table, "xdts_") {
+		if strings.HasPrefix(strings.ToLower(event.Table), "xdts_") {
 			return errors.New("load event targets reserved internal table")
 		}
 		if event.Kind == "ddl" {
@@ -145,7 +145,7 @@ func (e *Engine) validateLoadBatch(batch *datav1alpha1.DataBatch) error {
 				return err
 			}
 			for _, table := range stmt.tables {
-				if !e.mappings[pair.Pair.Id].MatchesTarget(table.schema, table.name) || strings.HasPrefix(table.name, "xdts_") {
+				if !e.mappings[pair.Pair.Id].MatchesTarget(table.schema, table.name) || strings.HasPrefix(strings.ToLower(table.name), "xdts_") {
 					return errors.New("load ddl references unassigned target table")
 				}
 			}

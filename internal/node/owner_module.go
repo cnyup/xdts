@@ -78,14 +78,39 @@ func (n *runtimeOwner) run(ctx context.Context) {
 			}
 			switch request.kind {
 			case "module-state":
-				request.respond(responseMessage{revision: n.state.Config.Revision, applied: n.executionFailure == nil && n.transition == nil, workers: len(n.workers), err: n.executionFailure})
-			case "revision":
-				request.respond(responseMessage{err: n.handleRevision(request.envelope)})
+				request.respond(responseMessage{configuration: n.configurationProgress(), err: n.executionFailure})
+			case "pipeline-configuration":
+				request.respond(responseMessage{err: n.handlePipelineConfiguration(ctx, request.envelope)})
 			default:
 				n.handleRequest(ctx, request)
 			}
 		}
 	}
+}
+
+func (n *runtimeOwner) configurationProgress() pipelineConfigurationProgress {
+	progress := pipelineConfigurationProgress{revision: n.state.Config.Revision, phase: pipelineApplied, workers: len(n.workers)}
+	if n.transition == nil {
+		return progress
+	}
+	progress.phase = pipelineApplying
+	if len(n.state.Config.Pipelines) == 0 || strings.EqualFold(n.state.Config.Pipelines[0].Channel.Status, "START") {
+		return progress
+	}
+	if pending := n.state.Pending[n.pipelineID]; pending != nil {
+		progress.batch = pending.Id
+	}
+	if window := n.state.Windows[n.pipelineID]; len(window) > 0 {
+		progress.batch = window[0].Batch.Id
+	}
+	if progress.batch != "" {
+		progress.phase = pipelineDraining
+		if progress.batch == n.state.LoadFailureBatch {
+			progress.phase = pipelineBlocked
+			progress.message = "Target could not load the retained batch"
+		}
+	}
+	return progress
 }
 
 func (n *runtimeOwner) startExecution() error {
@@ -173,6 +198,9 @@ func (n *runtimeOwner) drainPublicationResults() {
 func (n *runtimeOwner) pipelineTick(ctx context.Context) {
 	n.expireDeferredControls(time.Now())
 	if n.executionFailure != nil {
+		if len(n.retiring) > 0 {
+			return // The current transition will retry after the old workers join.
+		}
 		n.executionFailure = n.startWorkers(ctx)
 		if n.executionFailure != nil {
 			return

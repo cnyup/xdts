@@ -166,7 +166,7 @@ func (e *Engine) verifyPlans(ctx context.Context, conn *sql.Conn, include, exclu
 		if err = rows.Scan(&schema, &name, &estimated); err != nil {
 			return nil, newDatabaseOperationError("check table enumeration read failed", err)
 		}
-		if strings.HasPrefix(name, "xdts_") {
+		if strings.HasPrefix(strings.ToLower(name), "xdts_") {
 			continue
 		}
 		pair, err := e.sourcePair(schema, name)

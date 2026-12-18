@@ -163,6 +163,22 @@ func (s *SQLite) Keys(prefix string) ([]string, error) {
 	return keys, err
 }
 
+// KeysInRange reads an ordered page from the primary-key index.
+func (s *SQLite) KeysInRange(ctx context.Context, start, end string, limit int) ([]string, error) {
+	if err := validateKey(start); err != nil {
+		return nil, err
+	}
+	if err := validateKey(end); err != nil {
+		return nil, err
+	}
+	if limit <= 0 || start >= end {
+		return nil, errors.New("invalid runtime key range")
+	}
+	var keys []string
+	err := s.orm.WithContext(ctx).Model(&snapshotRow{}).Where("id >= ? AND id < ?", start, end).Order("id").Limit(limit).Pluck("id", &keys).Error
+	return keys, err
+}
+
 // Close releases the runtime database.
 func (s *SQLite) Close() error {
 	sqlDB, err := s.orm.DB()
@@ -180,9 +196,10 @@ func validateKey(key string) error {
 }
 
 var (
-	_ Interface  = (*SQLite)(nil)
-	_ Transactor = (*SQLite)(nil)
-	_ Deleter    = (*SQLite)(nil)
+	_ Interface      = (*SQLite)(nil)
+	_ Transactor     = (*SQLite)(nil)
+	_ KeyRangeLister = (*SQLite)(nil)
+	_ Deleter        = (*SQLite)(nil)
 )
 
 // NewSQLite opens a private pure-Go SQLite database and prepares its tables.

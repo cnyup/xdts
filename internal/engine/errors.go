@@ -43,7 +43,7 @@ func Classify(err error) ErrorCode {
 	case errors.Is(err, errDDLFailed):
 		return CodeDDL
 	}
-	for _, prefix := range []string{"BINLOG_PURGED", "SOURCE_GTID_GAP", "SNAPSHOT_EXPIRED", "TARGET_WARNING", "NO_PRIMARY_KEY", "CONFLICT_UNRESOLVED"} {
+	for _, prefix := range []string{"BINLOG_PURGED", "SOURCE_GTID_GAP", "SNAPSHOT_EXPIRED", "TARGET_WARNING", "NO_PRIMARY_KEY", "CONFLICT_UNRESOLVED", "LOOP_CONTROL_UNAVAILABLE"} {
 		if strings.HasPrefix(err.Error(), prefix+":") {
 			return ErrorCode(prefix)
 		}

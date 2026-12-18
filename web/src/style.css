@@ -232,6 +232,7 @@ legend { padding: 0 0 13px; width: 100%; color: var(--muted); font-size: 13px; f
 .full-sync-position { border-top: 1px solid var(--line); padding-top: 9px; font-size: 12px; line-height: 1.7; color: var(--muted); }
 .full-sync-position p { margin: 0 0 6px; }
 .full-sync-position code { display: block; color: var(--text-secondary); overflow-wrap: anywhere; }
+.full-sync-progress .full-sync-replay { grid-template-columns: minmax(0, 1fr); }
 .initial-loading { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--muted); gap: 18px; }
 .panel .initial-loading { min-height: 260px; }
 .skip-link { position: fixed; top: -100px; left: 20px; padding: 12px; background: white; color: var(--accent); z-index: 100; }

@@ -31,17 +31,35 @@ func (n *runtimeOwner) stageCallbacks() stagetask.Callbacks {
 			result := n.ensureControlMirror(ctx, config, revision, generation, leadership)
 			return result.control, result.err
 		},
-		ReadJournal: func(ctx context.Context, key string) (journal.Record, error) {
+		ReceiptCheckpoint: func(ctx context.Context, pipeline string) (stagetask.ReceiptCheckpoint, error) {
+			result := n.submit(ctx, requestMessage{kind: "receipt-gc", pipeline: pipeline})
+			return stagetask.ReceiptCheckpoint{Config: result.cfg, Revision: result.configRevision, Control: result.control, Completion: result.receiptCompletion}, result.err
+		},
+		ReadJournal: func(ctx context.Context, key string, ordered *datav1alpha1.DataBatch) (journal.Record, error) {
 			bounded, cancel := context.WithTimeout(ctx, 5*time.Minute)
 			defer cancel()
-			result := n.submit(bounded, requestMessage{kind: "stage-lookup", stageKey: key})
+			request := requestMessage{kind: "stage-lookup", stageKey: key}
+			if ordered != nil {
+				request.kind, request.batch = "ordered-lookup", orderedBatchIdentity(ordered)
+			}
+			result := n.submit(bounded, request)
 			return result.stageRecord, result.err
 		},
-		CommitJournal: func(ctx context.Context, key string, record journal.Record, telemetry workermodel.Telemetry) (journal.Record, error) {
+		CommitJournal: func(ctx context.Context, key string, record journal.Record, telemetry workermodel.Telemetry, ordered *datav1alpha1.DataBatch) (journal.Record, error) {
 			bounded, cancel := context.WithTimeout(ctx, 5*time.Minute)
 			defer cancel()
-			result := n.submit(bounded, requestMessage{kind: "stage-save", stageKey: key, stageRecord: record, metric: telemetry.Metric, status: telemetry.Status})
+			request := requestMessage{kind: "stage-save", stageKey: key, stageRecord: record, metric: telemetry.Metric, status: telemetry.Status}
+			if ordered != nil {
+				request.kind, request.batch = "ordered-save", orderedBatchIdentity(ordered)
+			}
+			result := n.submit(bounded, request)
 			return result.stageRecord, result.err
+		},
+		ValidateLoad: func(ctx context.Context, batch *datav1alpha1.DataBatch) (bool, error) {
+			bounded, cancel := context.WithTimeout(ctx, 5*time.Minute)
+			defer cancel()
+			result := n.submit(bounded, requestMessage{kind: "load-check", batch: orderedBatchIdentity(batch)})
+			return result.applied, result.err
 		},
 		ReportFailure: n.workerError,
 	}

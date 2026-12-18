@@ -340,6 +340,24 @@
 .inspection .full-sync-progress {
   margin-bottom: 16px;
 }
+.pipeline-configuration {
+  margin-block: 16px;
+  font-size: 13px;
+}
+.pipeline-configuration ul {
+  margin-top: 6px;
+}
+.pipeline-configuration li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding-block: 6px;
+  border-top: 1px solid var(--line);
+}
+.pipeline-configuration small {
+  color: var(--muted);
+}
 .setup ol {
   display: grid;
   grid-template-columns: repeat(5, 1fr);

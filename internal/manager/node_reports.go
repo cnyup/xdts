@@ -65,10 +65,12 @@ func (m *Manager) handleNodeReport(body []byte, resume bool) (*runtimev1alpha1.R
 		if h.Revision > s.Revision {
 			return resources.Failure(409, "node configuration is newer than manager"), false
 		}
+		legacyStarted := h.System != nil && !supportsPipelineConfiguration(s.Nodes[index]) &&
+			m.retireLegacyNodeObservations(s.Nodes[index], h.Revision, metav1.Time(e.At))
 		if returned {
 			m.releasePublicationRetries(e.NodeId)
 		}
-		if h.Revision != s.Revision || e.Kind == runtimev1alpha1.KindHello {
+		if h.Revision != s.Revision || e.Kind == runtimev1alpha1.KindHello || legacyStarted {
 			if err := m.queueNodeConfiguration(s.Nodes[index]); err != nil {
 				return resources.Failure(500, "configuration encoding failed"), false
 			}
@@ -77,6 +79,12 @@ func (m *Manager) handleNodeReport(body []byte, resume bool) (*runtimev1alpha1.R
 		var ack = &runtimev1alpha1.Ack{}
 		if e.DecodePayload(ack) != nil {
 			return resources.Failure(400, "invalid config acknowledgment"), false
+		}
+		if ack.PipelineConfiguration != nil {
+			return m.recordPipelineConfiguration(e, ack, s.Nodes[index])
+		}
+		if e.PipelineId != "" {
+			return resources.Failure(400, "invalid node configuration acknowledgment"), false
 		}
 		if !ack.Success {
 			return resources.Success(200, &apiv1alpha1.OperationResult{Ok: true}), false
@@ -119,6 +127,7 @@ func (m *Manager) handleNodeReport(body []byte, resume bool) (*runtimev1alpha1.R
 		if !slices.Contains([]string{"SELECT", "EXTRACT", "TRANSFORM", "LOAD", "PIPELINE"}, v.Stage) || !slices.Contains([]string{"RUNNING", "STOPPED", "PAUSED", "ERROR", "STARTING", "IDLE"}, v.Status) {
 			return resources.Failure(400, "invalid pipeline status"), false
 		}
+		v.ConfigRevision, v.AppliedConfigRevision, v.DesiredConfigRevision, v.BlockingBatchId = 0, 0, 0, ""
 		for _, pipeline := range s.Pipelines {
 			if pipeline.Id != v.PipelineId {
 				continue
@@ -195,10 +204,20 @@ func (m *Manager) handleNodeReport(body []byte, resume bool) (*runtimev1alpha1.R
 			}
 		}
 		if !replaced {
-			s.Statuses = boundedAppend(s.Statuses, v, 1000)
-			if len(m.state.StatusOrder) > 1000 {
-				retained := make(map[string]statemodel.StatusReportOrder, len(s.Statuses))
+			overLimit := len(m.state.StatusOrder) > liveTelemetryLimit
+			if overLimit {
+				oldest := slices.IndexFunc(s.Statuses, func(status *telemetryv1alpha1.NodeStatus) bool { return status.Stage != configurationStage })
+				if oldest >= 0 {
+					s.Statuses = slices.Delete(s.Statuses, oldest, oldest+1)
+				}
+			}
+			s.Statuses = append(s.Statuses, v)
+			if overLimit {
+				retained := make(map[string]statemodel.StatusReportOrder, liveTelemetryLimit)
 				for _, status := range s.Statuses {
+					if status.Stage == configurationStage {
+						continue
+					}
 					key := status.NodeId + "/" + status.PipelineId + "/" + status.Stage
 					retained[key] = m.state.StatusOrder[key]
 				}

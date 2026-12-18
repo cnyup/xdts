@@ -31,6 +31,7 @@ type fieldPlan struct {
 	index int
 	// nameSize is the size of the name as a JSON string, and of the colon after it.
 	nameSize int
+	omitZero bool
 }
 
 // plan reads the fields of a struct type as jsonValue does: those that are exported and are not
@@ -61,7 +62,7 @@ func (s *sizer) plan(t reflect.Type) *structPlan {
 			break
 		}
 		names[name] = true
-		plan.fields = append(plan.fields, fieldPlan{index: i, nameSize: size + 1})
+		plan.fields = append(plan.fields, fieldPlan{index: i, nameSize: size + 1, omitZero: omitZeroMessageJSONField(t, name)})
 	}
 	if s.plans == nil {
 		s.plans = make(map[reflect.Type]*structPlan)
@@ -97,15 +98,19 @@ func (s *sizer) value(v reflect.Value) (int, bool) {
 			return 0, false
 		}
 		total := 2
-		for i, field := range plan.fields {
-			size, ok := s.value(v.Field(field.index))
+		for _, field := range plan.fields {
+			value := v.Field(field.index)
+			if field.omitZero && value.IsZero() {
+				continue
+			}
+			size, ok := s.value(value)
 			if !ok {
 				return 0, false
 			}
-			total += field.nameSize + size
-			if i > 0 {
+			if total > 2 {
 				total++
 			}
+			total += field.nameSize + size
 		}
 		return total, true
 	case reflect.Bool:

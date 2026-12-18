@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -341,9 +342,15 @@ func (m *Manager) publicationDueAt(pending statemodel.OutboundMessage, now, prob
 	if !pending.AwaitConfig {
 		return true
 	}
+	index := slices.IndexFunc(m.state.Snapshot.Commands, func(command *runtimev1alpha1.Command) bool { return command.Id == pending.ID })
+	if index < 0 {
+		return false
+	}
+	command := m.state.Snapshot.Commands[index]
 	for _, node := range m.state.Snapshot.Nodes {
-		if node.Id == pending.NodeID && node.ConfigRevision >= pending.Revision {
-			return true
+		if node.Id == pending.NodeID {
+			applied, _ := m.pipelineConfigurationApplied(node, command.PipelineId, pending.Revision)
+			return applied
 		}
 	}
 	return false

@@ -69,7 +69,7 @@ func (n *runtimeOwner) reviseConfiguration(cfg *runtimev1alpha1.RuntimeConfig) e
 	return nil
 }
 
-func (n *runtimeOwner) handleRevision(envelope *runtimev1alpha1.Envelope) error {
+func (n *runtimeOwner) handlePipelineConfiguration(ctx context.Context, envelope *runtimev1alpha1.Envelope) error {
 	if envelope == nil || envelope.Kind != runtimev1alpha1.KindConfig || envelope.NodeId != n.config.GetId() || !envelope.Verify(n.config.GetMessageKey()) {
 		return errors.New("invalid pipeline revision authentication")
 	}
@@ -81,7 +81,7 @@ func (n *runtimeOwner) handleRevision(envelope *runtimev1alpha1.Envelope) error 
 		return errors.New("configuration identity mismatch")
 	}
 	if !proto.Equal(&runtimev1alpha1.RuntimeConfig{Pipelines: cfg.Pipelines}, &runtimev1alpha1.RuntimeConfig{Pipelines: n.state.Config.Pipelines}) {
-		return errors.New("effective pipeline configuration changed")
+		return n.handleEnvelope(ctx, envelope)
 	}
 	return n.reviseConfiguration(cfg)
 }

@@ -374,9 +374,13 @@ type Command struct {
 	Keys       []*KeyTuple `protobuf:"bytes,17,rep,name=keys,proto3" json:"keys,omitempty"`
 	// Argument of verify: one stage of a consistency check. A node answers it with Ack.verify and keeps nothing
 	// of it in its state.
-	Verify        *VerifyRequest `protobuf:"bytes,18,opt,name=verify,proto3" json:"verify,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Verify *VerifyRequest `protobuf:"bytes,18,opt,name=verify,proto3" json:"verify,omitempty"`
+	// Completion action for a full synchronization that catches up before publishing its result.
+	FullSyncCompletion string `protobuf:"bytes,19,opt,name=full_sync_completion,json=fullSyncCompletion,proto3" json:"full_sync_completion,omitempty"`
+	// Persist and retry admitted segmented snapshot batches across selector leases.
+	SnapshotResume bool `protobuf:"varint,20,opt,name=snapshot_resume,json=snapshotResume,proto3" json:"snapshot_resume,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Command) Reset() {
@@ -533,6 +537,20 @@ func (x *Command) GetVerify() *VerifyRequest {
 		return x.Verify
 	}
 	return nil
+}
+
+func (x *Command) GetFullSyncCompletion() string {
+	if x != nil {
+		return x.FullSyncCompletion
+	}
+	return ""
+}
+
+func (x *Command) GetSnapshotResume() bool {
+	if x != nil {
+		return x.SnapshotResume
+	}
+	return false
 }
 
 // KeyTuple holds the values of one key, in the order of the key columns of the command.
@@ -1105,6 +1123,10 @@ type FullSyncProgress struct {
 	CompletedBatches uint64                 `protobuf:"varint,6,opt,name=completed_batches,json=completedBatches,proto3" json:"completed_batches,omitempty"`
 	Attempt          uint64                 `protobuf:"varint,7,opt,name=attempt,proto3" json:"attempt,omitempty"`
 	EstimatedRows    uint64                 `protobuf:"varint,8,opt,name=estimated_rows,json=estimatedRows,proto3" json:"estimated_rows,omitempty"`
+	ReplayGoal       string                 `protobuf:"bytes,9,opt,name=replay_goal,json=replayGoal,proto3" json:"replay_goal,omitempty"`
+	ReplayRead       *v1alpha12.Position    `protobuf:"bytes,10,opt,name=replay_read,json=replayRead,proto3" json:"replay_read,omitempty"`
+	ReplayApplied    *v1alpha12.Position    `protobuf:"bytes,11,opt,name=replay_applied,json=replayApplied,proto3" json:"replay_applied,omitempty"`
+	BlockingBatchId  string                 `protobuf:"bytes,12,opt,name=blocking_batch_id,json=blockingBatchId,proto3" json:"blocking_batch_id,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -1193,6 +1215,34 @@ func (x *FullSyncProgress) GetEstimatedRows() uint64 {
 		return x.EstimatedRows
 	}
 	return 0
+}
+
+func (x *FullSyncProgress) GetReplayGoal() string {
+	if x != nil {
+		return x.ReplayGoal
+	}
+	return ""
+}
+
+func (x *FullSyncProgress) GetReplayRead() *v1alpha12.Position {
+	if x != nil {
+		return x.ReplayRead
+	}
+	return nil
+}
+
+func (x *FullSyncProgress) GetReplayApplied() *v1alpha12.Position {
+	if x != nil {
+		return x.ReplayApplied
+	}
+	return nil
+}
+
+func (x *FullSyncProgress) GetBlockingBatchId() string {
+	if x != nil {
+		return x.BlockingBatchId
+	}
+	return ""
 }
 
 type Snapshot struct {
@@ -1469,6 +1519,8 @@ type PipelineConfig struct {
 	Token    string                 `protobuf:"bytes,4,opt,name=token,proto3" json:"token,omitempty"`
 	// Computed by the manager from the full data-source graph.
 	LoopProtected bool `protobuf:"varint,5,opt,name=loop_protected,json=loopProtected,proto3" json:"loop_protected,omitempty"`
+	// Negotiated by the Manager for endpoints that support target-ordered SETL.
+	TargetOrdered bool `protobuf:"varint,6,opt,name=target_ordered,json=targetOrdered,proto3" json:"target_ordered,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1534,6 +1586,13 @@ func (x *PipelineConfig) GetToken() string {
 func (x *PipelineConfig) GetLoopProtected() bool {
 	if x != nil {
 		return x.LoopProtected
+	}
+	return false
+}
+
+func (x *PipelineConfig) GetTargetOrdered() bool {
+	if x != nil {
+		return x.TargetOrdered
 	}
 	return false
 }
@@ -1676,9 +1735,12 @@ type Ack struct {
 	Metadata *MetadataResult        `protobuf:"bytes,6,opt,name=metadata,proto3" json:"metadata,omitempty"`
 	FullSync *FullSyncProgress      `protobuf:"bytes,7,opt,name=full_sync,json=fullSync,proto3" json:"full_sync,omitempty"`
 	// The answer to a verify command.
-	Verify        *VerifyResult `protobuf:"bytes,8,opt,name=verify,proto3" json:"verify,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Verify *VerifyResult `protobuf:"bytes,8,opt,name=verify,proto3" json:"verify,omitempty"`
+	// Pipeline-scoped config report. Success remains false for compatibility
+	// with managers that only understand node-wide configuration ACKs.
+	PipelineConfiguration *PipelineConfigurationObservation `protobuf:"bytes,9,opt,name=pipeline_configuration,json=pipelineConfiguration,proto3" json:"pipeline_configuration,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *Ack) Reset() {
@@ -1767,6 +1829,73 @@ func (x *Ack) GetVerify() *VerifyResult {
 	return nil
 }
 
+func (x *Ack) GetPipelineConfiguration() *PipelineConfigurationObservation {
+	if x != nil {
+		return x.PipelineConfiguration
+	}
+	return nil
+}
+
+type PipelineConfigurationObservation struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Phase           string                 `protobuf:"bytes,1,opt,name=phase,proto3" json:"phase,omitempty"`
+	Message         string                 `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`
+	BlockingBatchId string                 `protobuf:"bytes,3,opt,name=blocking_batch_id,json=blockingBatchId,proto3" json:"blocking_batch_id,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *PipelineConfigurationObservation) Reset() {
+	*x = PipelineConfigurationObservation{}
+	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PipelineConfigurationObservation) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PipelineConfigurationObservation) ProtoMessage() {}
+
+func (x *PipelineConfigurationObservation) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PipelineConfigurationObservation.ProtoReflect.Descriptor instead.
+func (*PipelineConfigurationObservation) Descriptor() ([]byte, []int) {
+	return file_proto_runtime_v1alpha1_generated_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *PipelineConfigurationObservation) GetPhase() string {
+	if x != nil {
+		return x.Phase
+	}
+	return ""
+}
+
+func (x *PipelineConfigurationObservation) GetMessage() string {
+	if x != nil {
+		return x.Message
+	}
+	return ""
+}
+
+func (x *PipelineConfigurationObservation) GetBlockingBatchId() string {
+	if x != nil {
+		return x.BlockingBatchId
+	}
+	return ""
+}
+
 type Hello struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
@@ -1779,7 +1908,7 @@ type Hello struct {
 
 func (x *Hello) Reset() {
 	*x = Hello{}
-	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[14]
+	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1791,7 +1920,7 @@ func (x *Hello) String() string {
 func (*Hello) ProtoMessage() {}
 
 func (x *Hello) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[14]
+	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1804,7 +1933,7 @@ func (x *Hello) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Hello.ProtoReflect.Descriptor instead.
 func (*Hello) Descriptor() ([]byte, []int) {
-	return file_proto_runtime_v1alpha1_generated_proto_rawDescGZIP(), []int{14}
+	return file_proto_runtime_v1alpha1_generated_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *Hello) GetName() string {
@@ -1852,13 +1981,18 @@ type PipelineControl struct {
 	CorrelationId string                 `protobuf:"bytes,13,opt,name=correlation_id,json=correlationId,proto3" json:"correlation_id,omitempty"`
 	Accepted      bool                   `protobuf:"varint,14,opt,name=accepted,proto3" json:"accepted,omitempty"`
 	Committed     *PipelineControl       `protobuf:"bytes,15,opt,name=committed,proto3" json:"committed,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Sequence committed in the current target-ordered run. Claims reset it.
+	WindowSequence uint64 `protobuf:"varint,16,opt,name=window_sequence,json=windowSequence,proto3" json:"window_sequence,omitempty"`
+	// First selector generation of the active resumable snapshot. Carried by
+	// CLAIM, STATE and the command's receipt completion proof.
+	SnapshotGeneration uint64 `protobuf:"varint,17,opt,name=snapshot_generation,json=snapshotGeneration,proto3" json:"snapshot_generation,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *PipelineControl) Reset() {
 	*x = PipelineControl{}
-	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[15]
+	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1870,7 +2004,7 @@ func (x *PipelineControl) String() string {
 func (*PipelineControl) ProtoMessage() {}
 
 func (x *PipelineControl) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[15]
+	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1883,7 +2017,7 @@ func (x *PipelineControl) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PipelineControl.ProtoReflect.Descriptor instead.
 func (*PipelineControl) Descriptor() ([]byte, []int) {
-	return file_proto_runtime_v1alpha1_generated_proto_rawDescGZIP(), []int{15}
+	return file_proto_runtime_v1alpha1_generated_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *PipelineControl) GetId() string {
@@ -1991,6 +2125,20 @@ func (x *PipelineControl) GetCommitted() *PipelineControl {
 	return nil
 }
 
+func (x *PipelineControl) GetWindowSequence() uint64 {
+	if x != nil {
+		return x.WindowSequence
+	}
+	return 0
+}
+
+func (x *PipelineControl) GetSnapshotGeneration() uint64 {
+	if x != nil {
+		return x.SnapshotGeneration
+	}
+	return 0
+}
+
 type MetadataResult struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Schemas       []string               `protobuf:"bytes,1,rep,name=schemas,proto3" json:"schemas,omitempty"`
@@ -2002,7 +2150,7 @@ type MetadataResult struct {
 
 func (x *MetadataResult) Reset() {
 	*x = MetadataResult{}
-	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[16]
+	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2014,7 +2162,7 @@ func (x *MetadataResult) String() string {
 func (*MetadataResult) ProtoMessage() {}
 
 func (x *MetadataResult) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[16]
+	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2027,7 +2175,7 @@ func (x *MetadataResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MetadataResult.ProtoReflect.Descriptor instead.
 func (*MetadataResult) Descriptor() ([]byte, []int) {
-	return file_proto_runtime_v1alpha1_generated_proto_rawDescGZIP(), []int{16}
+	return file_proto_runtime_v1alpha1_generated_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *MetadataResult) GetSchemas() []string {
@@ -2061,7 +2209,7 @@ type TableMetadata struct {
 
 func (x *TableMetadata) Reset() {
 	*x = TableMetadata{}
-	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[17]
+	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2073,7 +2221,7 @@ func (x *TableMetadata) String() string {
 func (*TableMetadata) ProtoMessage() {}
 
 func (x *TableMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[17]
+	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2086,7 +2234,7 @@ func (x *TableMetadata) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TableMetadata.ProtoReflect.Descriptor instead.
 func (*TableMetadata) Descriptor() ([]byte, []int) {
-	return file_proto_runtime_v1alpha1_generated_proto_rawDescGZIP(), []int{17}
+	return file_proto_runtime_v1alpha1_generated_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *TableMetadata) GetSchema() string {
@@ -2115,7 +2263,7 @@ type ColumnMetadata struct {
 
 func (x *ColumnMetadata) Reset() {
 	*x = ColumnMetadata{}
-	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[18]
+	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2127,7 +2275,7 @@ func (x *ColumnMetadata) String() string {
 func (*ColumnMetadata) ProtoMessage() {}
 
 func (x *ColumnMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[18]
+	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2140,7 +2288,7 @@ func (x *ColumnMetadata) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ColumnMetadata.ProtoReflect.Descriptor instead.
 func (*ColumnMetadata) Descriptor() ([]byte, []int) {
-	return file_proto_runtime_v1alpha1_generated_proto_rawDescGZIP(), []int{18}
+	return file_proto_runtime_v1alpha1_generated_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *ColumnMetadata) GetName() string {
@@ -2188,7 +2336,7 @@ type Request struct {
 
 func (x *Request) Reset() {
 	*x = Request{}
-	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[19]
+	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2200,7 +2348,7 @@ func (x *Request) String() string {
 func (*Request) ProtoMessage() {}
 
 func (x *Request) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[19]
+	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2213,7 +2361,7 @@ func (x *Request) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Request.ProtoReflect.Descriptor instead.
 func (*Request) Descriptor() ([]byte, []int) {
-	return file_proto_runtime_v1alpha1_generated_proto_rawDescGZIP(), []int{19}
+	return file_proto_runtime_v1alpha1_generated_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *Request) GetApiVersion() string {
@@ -2284,7 +2432,7 @@ type Response struct {
 
 func (x *Response) Reset() {
 	*x = Response{}
-	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[20]
+	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2296,7 +2444,7 @@ func (x *Response) String() string {
 func (*Response) ProtoMessage() {}
 
 func (x *Response) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[20]
+	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2309,7 +2457,7 @@ func (x *Response) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Response.ProtoReflect.Descriptor instead.
 func (*Response) Descriptor() ([]byte, []int) {
-	return file_proto_runtime_v1alpha1_generated_proto_rawDescGZIP(), []int{20}
+	return file_proto_runtime_v1alpha1_generated_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *Response) GetStatus() int32 {
@@ -2344,7 +2492,7 @@ type DeliveryResult struct {
 
 func (x *DeliveryResult) Reset() {
 	*x = DeliveryResult{}
-	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[21]
+	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2356,7 +2504,7 @@ func (x *DeliveryResult) String() string {
 func (*DeliveryResult) ProtoMessage() {}
 
 func (x *DeliveryResult) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[21]
+	mi := &file_proto_runtime_v1alpha1_generated_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2369,7 +2517,7 @@ func (x *DeliveryResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeliveryResult.ProtoReflect.Descriptor instead.
 func (*DeliveryResult) Descriptor() ([]byte, []int) {
-	return file_proto_runtime_v1alpha1_generated_proto_rawDescGZIP(), []int{21}
+	return file_proto_runtime_v1alpha1_generated_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *DeliveryResult) GetToken() string {
@@ -2418,7 +2566,7 @@ const file_proto_runtime_v1alpha1_generated_proto_rawDesc = "" +
 	"\vapi_version\x18d \x01(\tR\n" +
 	"apiVersion\x12#\n" +
 	"\rresource_kind\x18e \x01(\tR\fresourceKindB\t\n" +
-	"\apayload\"\xc9\x06\n" +
+	"\apayload\"\xa4\a\n" +
 	"\aCommand\x12R\n" +
 	"\rsource_config\x18\x01 \x01(\v2-.xdts.io.mysql.proto.core.v1alpha1.DataSourceR\fsourceConfig\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\x12\x17\n" +
@@ -2440,7 +2588,9 @@ const file_proto_runtime_v1alpha1_generated_proto_rawDesc = "" +
 	"\vkey_columns\x18\x10 \x03(\tR\n" +
 	"keyColumns\x12B\n" +
 	"\x04keys\x18\x11 \x03(\v2..xdts.io.mysql.proto.runtime.v1alpha1.KeyTupleR\x04keys\x12K\n" +
-	"\x06verify\x18\x12 \x01(\v23.xdts.io.mysql.proto.runtime.v1alpha1.VerifyRequestR\x06verify\"\"\n" +
+	"\x06verify\x18\x12 \x01(\v23.xdts.io.mysql.proto.runtime.v1alpha1.VerifyRequestR\x06verify\x120\n" +
+	"\x14full_sync_completion\x18\x13 \x01(\tR\x12fullSyncCompletion\x12'\n" +
+	"\x0fsnapshot_resume\x18\x14 \x01(\bR\x0esnapshotResume\"\"\n" +
 	"\bKeyTuple\x12\x16\n" +
 	"\x06values\x18\x01 \x03(\tR\x06values\"\xe9\x02\n" +
 	"\rVerifyRequest\x12\x14\n" +
@@ -2498,7 +2648,7 @@ const file_proto_runtime_v1alpha1_generated_proto_rawDesc = "" +
 	"\x05stage\x18\x01 \x01(\tR\x05stage\x12F\n" +
 	"\x05units\x18\x02 \x03(\v20.xdts.io.mysql.proto.runtime.v1alpha1.VerifyUnitR\x05units\x12\x16\n" +
 	"\x06cursor\x18\x03 \x01(\tR\x06cursor\x12\x12\n" +
-	"\x04done\x18\x04 \x01(\bR\x04done\"\x97\x02\n" +
+	"\x04done\x18\x04 \x01(\bR\x04done\"\x86\x04\n" +
 	"\x10FullSyncProgress\x12\x14\n" +
 	"\x05stage\x18\x01 \x01(\tR\x05stage\x12\x16\n" +
 	"\x06tables\x18\x02 \x01(\x04R\x06tables\x12!\n" +
@@ -2508,7 +2658,14 @@ const file_proto_runtime_v1alpha1_generated_proto_rawDesc = "" +
 	"\rtotal_batches\x18\x05 \x01(\x04R\ftotalBatches\x12+\n" +
 	"\x11completed_batches\x18\x06 \x01(\x04R\x10completedBatches\x12\x18\n" +
 	"\aattempt\x18\a \x01(\x04R\aattempt\x12%\n" +
-	"\x0eestimated_rows\x18\b \x01(\x04R\restimatedRows\"\x8d\f\n" +
+	"\x0eestimated_rows\x18\b \x01(\x04R\restimatedRows\x12\x1f\n" +
+	"\vreplay_goal\x18\t \x01(\tR\n" +
+	"replayGoal\x12L\n" +
+	"\vreplay_read\x18\n" +
+	" \x01(\v2+.xdts.io.mysql.proto.core.v1alpha1.PositionR\n" +
+	"replayRead\x12R\n" +
+	"\x0ereplay_applied\x18\v \x01(\v2+.xdts.io.mysql.proto.core.v1alpha1.PositionR\rreplayApplied\x12*\n" +
+	"\x11blocking_batch_id\x18\f \x01(\tR\x0fblockingBatchId\"\x8d\f\n" +
 	"\bSnapshot\x12\x1a\n" +
 	"\brevision\x18\x01 \x01(\x04R\brevision\x12=\n" +
 	"\x05nodes\x18\x02 \x03(\v2'.xdts.io.mysql.proto.core.v1alpha1.NodeR\x05nodes\x12G\n" +
@@ -2537,13 +2694,14 @@ const file_proto_runtime_v1alpha1_generated_proto_rawDesc = "" +
 	"\x04pair\x18\x01 \x01(\v20.xdts.io.mysql.proto.core.v1alpha1.DataMediaPairR\x04pair\x12E\n" +
 	"\x06source\x18\x02 \x01(\v2-.xdts.io.mysql.proto.core.v1alpha1.DataSourceR\x06source\x12E\n" +
 	"\x06target\x18\x03 \x01(\v2-.xdts.io.mysql.proto.core.v1alpha1.DataSourceR\x06target\x12A\n" +
-	"\x06script\x18\x04 \x01(\v2).xdts.io.mysql.proto.core.v1alpha1.ScriptR\x06script\"\xa4\x02\n" +
+	"\x06script\x18\x04 \x01(\v2).xdts.io.mysql.proto.core.v1alpha1.ScriptR\x06script\"\xcb\x02\n" +
 	"\x0ePipelineConfig\x12G\n" +
 	"\bpipeline\x18\x01 \x01(\v2+.xdts.io.mysql.proto.core.v1alpha1.PipelineR\bpipeline\x12D\n" +
 	"\achannel\x18\x02 \x01(\v2*.xdts.io.mysql.proto.core.v1alpha1.ChannelR\achannel\x12F\n" +
 	"\x05pairs\x18\x03 \x03(\v20.xdts.io.mysql.proto.runtime.v1alpha1.PairConfigR\x05pairs\x12\x14\n" +
 	"\x05token\x18\x04 \x01(\tR\x05token\x12%\n" +
-	"\x0eloop_protected\x18\x05 \x01(\bR\rloopProtected\"\x82\x01\n" +
+	"\x0eloop_protected\x18\x05 \x01(\bR\rloopProtected\x12%\n" +
+	"\x0etarget_ordered\x18\x06 \x01(\bR\rtargetOrdered\"\x82\x01\n" +
 	"\x16PipelineConfigRevision\x12\x1a\n" +
 	"\brevision\x18\x01 \x01(\x04R\brevision\x12L\n" +
 	"\x06config\x18\x02 \x01(\v24.xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfigR\x06config\"\xb9\x02\n" +
@@ -2552,7 +2710,7 @@ const file_proto_runtime_v1alpha1_generated_proto_rawDesc = "" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12R\n" +
 	"\tpipelines\x18\x03 \x03(\v24.xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfigR\tpipelines\x12G\n" +
 	"\asources\x18\x04 \x03(\v2-.xdts.io.mysql.proto.core.v1alpha1.DataSourceR\asources\x12V\n" +
-	"\ahistory\x18\x05 \x03(\v2<.xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfigRevisionR\ahistory\"\xa1\x03\n" +
+	"\ahistory\x18\x05 \x03(\v2<.xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfigRevisionR\ahistory\"\xa0\x04\n" +
 	"\x03Ack\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1a\n" +
 	"\brevision\x18\x02 \x01(\x04R\brevision\x12\x18\n" +
@@ -2561,12 +2719,17 @@ const file_proto_runtime_v1alpha1_generated_proto_rawDesc = "" +
 	"\bposition\x18\x05 \x01(\v2+.xdts.io.mysql.proto.core.v1alpha1.PositionR\bposition\x12P\n" +
 	"\bmetadata\x18\x06 \x01(\v24.xdts.io.mysql.proto.runtime.v1alpha1.MetadataResultR\bmetadata\x12S\n" +
 	"\tfull_sync\x18\a \x01(\v26.xdts.io.mysql.proto.runtime.v1alpha1.FullSyncProgressR\bfullSync\x12J\n" +
-	"\x06verify\x18\b \x01(\v22.xdts.io.mysql.proto.runtime.v1alpha1.VerifyResultR\x06verify\"\x98\x01\n" +
+	"\x06verify\x18\b \x01(\v22.xdts.io.mysql.proto.runtime.v1alpha1.VerifyResultR\x06verify\x12}\n" +
+	"\x16pipeline_configuration\x18\t \x01(\v2F.xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfigurationObservationR\x15pipelineConfiguration\"~\n" +
+	" PipelineConfigurationObservation\x12\x14\n" +
+	"\x05phase\x18\x01 \x01(\tR\x05phase\x12\x18\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\x12*\n" +
+	"\x11blocking_batch_id\x18\x03 \x01(\tR\x0fblockingBatchId\"\x98\x01\n" +
 	"\x05Hello\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1a\n" +
 	"\brevision\x18\x02 \x01(\x04R\brevision\x12\x18\n" +
 	"\aversion\x18\x03 \x01(\tR\aversion\x12E\n" +
-	"\x06system\x18\x04 \x01(\v2-.xdts.io.mysql.proto.core.v1alpha1.SystemInfoR\x06system\"\xc5\x06\n" +
+	"\x06system\x18\x04 \x01(\v2-.xdts.io.mysql.proto.core.v1alpha1.SystemInfoR\x06system\"\x9f\a\n" +
 	"\x0fPipelineControl\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1f\n" +
 	"\vpipeline_id\x18\x02 \x01(\tR\n" +
@@ -2588,7 +2751,9 @@ const file_proto_runtime_v1alpha1_generated_proto_rawDesc = "" +
 	"\ffile_changes\x18\f \x03(\v2F.xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl.FileChangesEntryR\vfileChanges\x12%\n" +
 	"\x0ecorrelation_id\x18\r \x01(\tR\rcorrelationId\x12\x1a\n" +
 	"\baccepted\x18\x0e \x01(\bR\baccepted\x12S\n" +
-	"\tcommitted\x18\x0f \x01(\v25.xdts.io.mysql.proto.runtime.v1alpha1.PipelineControlR\tcommitted\x1a@\n" +
+	"\tcommitted\x18\x0f \x01(\v25.xdts.io.mysql.proto.runtime.v1alpha1.PipelineControlR\tcommitted\x12'\n" +
+	"\x0fwindow_sequence\x18\x10 \x01(\x04R\x0ewindowSequence\x12/\n" +
+	"\x13snapshot_generation\x18\x11 \x01(\x04R\x12snapshotGeneration\x1a@\n" +
 	"\x12FileInventoryEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a>\n" +
@@ -2639,131 +2804,135 @@ func file_proto_runtime_v1alpha1_generated_proto_rawDescGZIP() []byte {
 	return file_proto_runtime_v1alpha1_generated_proto_rawDescData
 }
 
-var file_proto_runtime_v1alpha1_generated_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
+var file_proto_runtime_v1alpha1_generated_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
 var file_proto_runtime_v1alpha1_generated_proto_goTypes = []any{
-	(*Envelope)(nil),                       // 0: xdts.io.mysql.proto.runtime.v1alpha1.Envelope
-	(*Command)(nil),                        // 1: xdts.io.mysql.proto.runtime.v1alpha1.Command
-	(*KeyTuple)(nil),                       // 2: xdts.io.mysql.proto.runtime.v1alpha1.KeyTuple
-	(*VerifyRequest)(nil),                  // 3: xdts.io.mysql.proto.runtime.v1alpha1.VerifyRequest
-	(*VerifyUnit)(nil),                     // 4: xdts.io.mysql.proto.runtime.v1alpha1.VerifyUnit
-	(*VerifyRow)(nil),                      // 5: xdts.io.mysql.proto.runtime.v1alpha1.VerifyRow
-	(*VerifyResult)(nil),                   // 6: xdts.io.mysql.proto.runtime.v1alpha1.VerifyResult
-	(*FullSyncProgress)(nil),               // 7: xdts.io.mysql.proto.runtime.v1alpha1.FullSyncProgress
-	(*Snapshot)(nil),                       // 8: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot
-	(*PairConfig)(nil),                     // 9: xdts.io.mysql.proto.runtime.v1alpha1.PairConfig
-	(*PipelineConfig)(nil),                 // 10: xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfig
-	(*PipelineConfigRevision)(nil),         // 11: xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfigRevision
-	(*RuntimeConfig)(nil),                  // 12: xdts.io.mysql.proto.runtime.v1alpha1.RuntimeConfig
-	(*Ack)(nil),                            // 13: xdts.io.mysql.proto.runtime.v1alpha1.Ack
-	(*Hello)(nil),                          // 14: xdts.io.mysql.proto.runtime.v1alpha1.Hello
-	(*PipelineControl)(nil),                // 15: xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl
-	(*MetadataResult)(nil),                 // 16: xdts.io.mysql.proto.runtime.v1alpha1.MetadataResult
-	(*TableMetadata)(nil),                  // 17: xdts.io.mysql.proto.runtime.v1alpha1.TableMetadata
-	(*ColumnMetadata)(nil),                 // 18: xdts.io.mysql.proto.runtime.v1alpha1.ColumnMetadata
-	(*Request)(nil),                        // 19: xdts.io.mysql.proto.runtime.v1alpha1.Request
-	(*Response)(nil),                       // 20: xdts.io.mysql.proto.runtime.v1alpha1.Response
-	(*DeliveryResult)(nil),                 // 21: xdts.io.mysql.proto.runtime.v1alpha1.DeliveryResult
-	nil,                                    // 22: xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl.FileInventoryEntry
-	nil,                                    // 23: xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl.FileChangesEntry
-	(*timestamppb.Timestamp)(nil),          // 24: google.protobuf.Timestamp
-	(*v1alpha1.NodeStatus)(nil),            // 25: xdts.io.mysql.proto.telemetry.v1alpha1.NodeStatus
-	(*v1alpha1.Metric)(nil),                // 26: xdts.io.mysql.proto.telemetry.v1alpha1.Metric
-	(*v1alpha1.LogRecord)(nil),             // 27: xdts.io.mysql.proto.telemetry.v1alpha1.LogRecord
-	(*v1alpha11.DataBatch)(nil),            // 28: xdts.io.mysql.proto.data.v1alpha1.DataBatch
-	(*v1alpha12.DataSource)(nil),           // 29: xdts.io.mysql.proto.core.v1alpha1.DataSource
-	(*v1alpha12.Position)(nil),             // 30: xdts.io.mysql.proto.core.v1alpha1.Position
-	(*v1alpha12.Node)(nil),                 // 31: xdts.io.mysql.proto.core.v1alpha1.Node
-	(*v1alpha12.Channel)(nil),              // 32: xdts.io.mysql.proto.core.v1alpha1.Channel
-	(*v1alpha12.Pipeline)(nil),             // 33: xdts.io.mysql.proto.core.v1alpha1.Pipeline
-	(*v1alpha12.Mapping)(nil),              // 34: xdts.io.mysql.proto.core.v1alpha1.Mapping
-	(*v1alpha12.AlarmRule)(nil),            // 35: xdts.io.mysql.proto.core.v1alpha1.AlarmRule
-	(*v1alpha12.User)(nil),                 // 36: xdts.io.mysql.proto.core.v1alpha1.User
-	(*v1alpha1.AlarmEvent)(nil),            // 37: xdts.io.mysql.proto.telemetry.v1alpha1.AlarmEvent
-	(*v1alpha1.AuditRecord)(nil),           // 38: xdts.io.mysql.proto.telemetry.v1alpha1.AuditRecord
-	(*v1alpha12.NotificationReceiver)(nil), // 39: xdts.io.mysql.proto.core.v1alpha1.NotificationReceiver
-	(*v1alpha12.Script)(nil),               // 40: xdts.io.mysql.proto.core.v1alpha1.Script
-	(*v1alpha12.ConsistencyCheck)(nil),     // 41: xdts.io.mysql.proto.core.v1alpha1.ConsistencyCheck
-	(*v1alpha1.ConsistencyState)(nil),      // 42: xdts.io.mysql.proto.telemetry.v1alpha1.ConsistencyState
-	(*v1alpha1.ConsistencyResult)(nil),     // 43: xdts.io.mysql.proto.telemetry.v1alpha1.ConsistencyResult
-	(*v1alpha12.AccessRole)(nil),           // 44: xdts.io.mysql.proto.core.v1alpha1.AccessRole
-	(*v1alpha12.DataMediaPair)(nil),        // 45: xdts.io.mysql.proto.core.v1alpha1.DataMediaPair
-	(*v1alpha12.SystemInfo)(nil),           // 46: xdts.io.mysql.proto.core.v1alpha1.SystemInfo
+	(*Envelope)(nil),                         // 0: xdts.io.mysql.proto.runtime.v1alpha1.Envelope
+	(*Command)(nil),                          // 1: xdts.io.mysql.proto.runtime.v1alpha1.Command
+	(*KeyTuple)(nil),                         // 2: xdts.io.mysql.proto.runtime.v1alpha1.KeyTuple
+	(*VerifyRequest)(nil),                    // 3: xdts.io.mysql.proto.runtime.v1alpha1.VerifyRequest
+	(*VerifyUnit)(nil),                       // 4: xdts.io.mysql.proto.runtime.v1alpha1.VerifyUnit
+	(*VerifyRow)(nil),                        // 5: xdts.io.mysql.proto.runtime.v1alpha1.VerifyRow
+	(*VerifyResult)(nil),                     // 6: xdts.io.mysql.proto.runtime.v1alpha1.VerifyResult
+	(*FullSyncProgress)(nil),                 // 7: xdts.io.mysql.proto.runtime.v1alpha1.FullSyncProgress
+	(*Snapshot)(nil),                         // 8: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot
+	(*PairConfig)(nil),                       // 9: xdts.io.mysql.proto.runtime.v1alpha1.PairConfig
+	(*PipelineConfig)(nil),                   // 10: xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfig
+	(*PipelineConfigRevision)(nil),           // 11: xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfigRevision
+	(*RuntimeConfig)(nil),                    // 12: xdts.io.mysql.proto.runtime.v1alpha1.RuntimeConfig
+	(*Ack)(nil),                              // 13: xdts.io.mysql.proto.runtime.v1alpha1.Ack
+	(*PipelineConfigurationObservation)(nil), // 14: xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfigurationObservation
+	(*Hello)(nil),                            // 15: xdts.io.mysql.proto.runtime.v1alpha1.Hello
+	(*PipelineControl)(nil),                  // 16: xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl
+	(*MetadataResult)(nil),                   // 17: xdts.io.mysql.proto.runtime.v1alpha1.MetadataResult
+	(*TableMetadata)(nil),                    // 18: xdts.io.mysql.proto.runtime.v1alpha1.TableMetadata
+	(*ColumnMetadata)(nil),                   // 19: xdts.io.mysql.proto.runtime.v1alpha1.ColumnMetadata
+	(*Request)(nil),                          // 20: xdts.io.mysql.proto.runtime.v1alpha1.Request
+	(*Response)(nil),                         // 21: xdts.io.mysql.proto.runtime.v1alpha1.Response
+	(*DeliveryResult)(nil),                   // 22: xdts.io.mysql.proto.runtime.v1alpha1.DeliveryResult
+	nil,                                      // 23: xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl.FileInventoryEntry
+	nil,                                      // 24: xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl.FileChangesEntry
+	(*timestamppb.Timestamp)(nil),            // 25: google.protobuf.Timestamp
+	(*v1alpha1.NodeStatus)(nil),              // 26: xdts.io.mysql.proto.telemetry.v1alpha1.NodeStatus
+	(*v1alpha1.Metric)(nil),                  // 27: xdts.io.mysql.proto.telemetry.v1alpha1.Metric
+	(*v1alpha1.LogRecord)(nil),               // 28: xdts.io.mysql.proto.telemetry.v1alpha1.LogRecord
+	(*v1alpha11.DataBatch)(nil),              // 29: xdts.io.mysql.proto.data.v1alpha1.DataBatch
+	(*v1alpha12.DataSource)(nil),             // 30: xdts.io.mysql.proto.core.v1alpha1.DataSource
+	(*v1alpha12.Position)(nil),               // 31: xdts.io.mysql.proto.core.v1alpha1.Position
+	(*v1alpha12.Node)(nil),                   // 32: xdts.io.mysql.proto.core.v1alpha1.Node
+	(*v1alpha12.Channel)(nil),                // 33: xdts.io.mysql.proto.core.v1alpha1.Channel
+	(*v1alpha12.Pipeline)(nil),               // 34: xdts.io.mysql.proto.core.v1alpha1.Pipeline
+	(*v1alpha12.Mapping)(nil),                // 35: xdts.io.mysql.proto.core.v1alpha1.Mapping
+	(*v1alpha12.AlarmRule)(nil),              // 36: xdts.io.mysql.proto.core.v1alpha1.AlarmRule
+	(*v1alpha12.User)(nil),                   // 37: xdts.io.mysql.proto.core.v1alpha1.User
+	(*v1alpha1.AlarmEvent)(nil),              // 38: xdts.io.mysql.proto.telemetry.v1alpha1.AlarmEvent
+	(*v1alpha1.AuditRecord)(nil),             // 39: xdts.io.mysql.proto.telemetry.v1alpha1.AuditRecord
+	(*v1alpha12.NotificationReceiver)(nil),   // 40: xdts.io.mysql.proto.core.v1alpha1.NotificationReceiver
+	(*v1alpha12.Script)(nil),                 // 41: xdts.io.mysql.proto.core.v1alpha1.Script
+	(*v1alpha12.ConsistencyCheck)(nil),       // 42: xdts.io.mysql.proto.core.v1alpha1.ConsistencyCheck
+	(*v1alpha1.ConsistencyState)(nil),        // 43: xdts.io.mysql.proto.telemetry.v1alpha1.ConsistencyState
+	(*v1alpha1.ConsistencyResult)(nil),       // 44: xdts.io.mysql.proto.telemetry.v1alpha1.ConsistencyResult
+	(*v1alpha12.AccessRole)(nil),             // 45: xdts.io.mysql.proto.core.v1alpha1.AccessRole
+	(*v1alpha12.DataMediaPair)(nil),          // 46: xdts.io.mysql.proto.core.v1alpha1.DataMediaPair
+	(*v1alpha12.SystemInfo)(nil),             // 47: xdts.io.mysql.proto.core.v1alpha1.SystemInfo
 }
 var file_proto_runtime_v1alpha1_generated_proto_depIdxs = []int32{
-	24, // 0: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.at:type_name -> google.protobuf.Timestamp
-	14, // 1: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.hello:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.Hello
+	25, // 0: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.at:type_name -> google.protobuf.Timestamp
+	15, // 1: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.hello:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.Hello
 	12, // 2: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.config:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.RuntimeConfig
 	13, // 3: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.config_ack:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.Ack
 	1,  // 4: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.command:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.Command
 	13, // 5: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.command_ack:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.Ack
-	14, // 6: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.heartbeat:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.Hello
-	25, // 7: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.status:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.NodeStatus
-	26, // 8: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.metrics:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.Metric
-	27, // 9: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.log:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.LogRecord
-	28, // 10: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.data:type_name -> xdts.io.mysql.proto.data.v1alpha1.DataBatch
+	15, // 6: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.heartbeat:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.Hello
+	26, // 7: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.status:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.NodeStatus
+	27, // 8: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.metrics:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.Metric
+	28, // 9: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.log:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.LogRecord
+	29, // 10: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.data:type_name -> xdts.io.mysql.proto.data.v1alpha1.DataBatch
 	13, // 11: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.data_ack:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.Ack
-	15, // 12: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.control:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl
-	29, // 13: xdts.io.mysql.proto.runtime.v1alpha1.Command.source_config:type_name -> xdts.io.mysql.proto.core.v1alpha1.DataSource
-	30, // 14: xdts.io.mysql.proto.runtime.v1alpha1.Command.position:type_name -> xdts.io.mysql.proto.core.v1alpha1.Position
-	24, // 15: xdts.io.mysql.proto.runtime.v1alpha1.Command.at:type_name -> google.protobuf.Timestamp
-	24, // 16: xdts.io.mysql.proto.runtime.v1alpha1.Command.completed_at:type_name -> google.protobuf.Timestamp
-	16, // 17: xdts.io.mysql.proto.runtime.v1alpha1.Command.metadata:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.MetadataResult
+	16, // 12: xdts.io.mysql.proto.runtime.v1alpha1.Envelope.control:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl
+	30, // 13: xdts.io.mysql.proto.runtime.v1alpha1.Command.source_config:type_name -> xdts.io.mysql.proto.core.v1alpha1.DataSource
+	31, // 14: xdts.io.mysql.proto.runtime.v1alpha1.Command.position:type_name -> xdts.io.mysql.proto.core.v1alpha1.Position
+	25, // 15: xdts.io.mysql.proto.runtime.v1alpha1.Command.at:type_name -> google.protobuf.Timestamp
+	25, // 16: xdts.io.mysql.proto.runtime.v1alpha1.Command.completed_at:type_name -> google.protobuf.Timestamp
+	17, // 17: xdts.io.mysql.proto.runtime.v1alpha1.Command.metadata:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.MetadataResult
 	7,  // 18: xdts.io.mysql.proto.runtime.v1alpha1.Command.full_sync:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.FullSyncProgress
 	2,  // 19: xdts.io.mysql.proto.runtime.v1alpha1.Command.keys:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.KeyTuple
 	3,  // 20: xdts.io.mysql.proto.runtime.v1alpha1.Command.verify:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.VerifyRequest
-	24, // 21: xdts.io.mysql.proto.runtime.v1alpha1.VerifyRequest.deadline:type_name -> google.protobuf.Timestamp
+	25, // 21: xdts.io.mysql.proto.runtime.v1alpha1.VerifyRequest.deadline:type_name -> google.protobuf.Timestamp
 	4,  // 22: xdts.io.mysql.proto.runtime.v1alpha1.VerifyRequest.units:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.VerifyUnit
 	5,  // 23: xdts.io.mysql.proto.runtime.v1alpha1.VerifyUnit.lines:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.VerifyRow
 	2,  // 24: xdts.io.mysql.proto.runtime.v1alpha1.VerifyUnit.source_only_keys:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.KeyTuple
 	2,  // 25: xdts.io.mysql.proto.runtime.v1alpha1.VerifyUnit.target_only_keys:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.KeyTuple
 	2,  // 26: xdts.io.mysql.proto.runtime.v1alpha1.VerifyUnit.changed_keys:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.KeyTuple
 	4,  // 27: xdts.io.mysql.proto.runtime.v1alpha1.VerifyResult.units:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.VerifyUnit
-	31, // 28: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.nodes:type_name -> xdts.io.mysql.proto.core.v1alpha1.Node
-	29, // 29: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.sources:type_name -> xdts.io.mysql.proto.core.v1alpha1.DataSource
-	32, // 30: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.channels:type_name -> xdts.io.mysql.proto.core.v1alpha1.Channel
-	33, // 31: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.pipelines:type_name -> xdts.io.mysql.proto.core.v1alpha1.Pipeline
-	34, // 32: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.mappings:type_name -> xdts.io.mysql.proto.core.v1alpha1.Mapping
-	35, // 33: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.alarm_rules:type_name -> xdts.io.mysql.proto.core.v1alpha1.AlarmRule
-	36, // 34: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.users:type_name -> xdts.io.mysql.proto.core.v1alpha1.User
-	25, // 35: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.statuses:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.NodeStatus
-	26, // 36: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.metrics:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.Metric
-	27, // 37: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.logs:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.LogRecord
-	37, // 38: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.alarms:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.AlarmEvent
-	1,  // 39: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.commands:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.Command
-	38, // 40: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.audit:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.AuditRecord
-	39, // 41: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.notification_receivers:type_name -> xdts.io.mysql.proto.core.v1alpha1.NotificationReceiver
-	40, // 42: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.scripts:type_name -> xdts.io.mysql.proto.core.v1alpha1.Script
-	41, // 43: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.consistency_checks:type_name -> xdts.io.mysql.proto.core.v1alpha1.ConsistencyCheck
-	42, // 44: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.consistency_states:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.ConsistencyState
-	43, // 45: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.consistency_results:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.ConsistencyResult
-	44, // 46: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.roles:type_name -> xdts.io.mysql.proto.core.v1alpha1.AccessRole
-	45, // 47: xdts.io.mysql.proto.runtime.v1alpha1.PairConfig.pair:type_name -> xdts.io.mysql.proto.core.v1alpha1.DataMediaPair
-	29, // 48: xdts.io.mysql.proto.runtime.v1alpha1.PairConfig.source:type_name -> xdts.io.mysql.proto.core.v1alpha1.DataSource
-	29, // 49: xdts.io.mysql.proto.runtime.v1alpha1.PairConfig.target:type_name -> xdts.io.mysql.proto.core.v1alpha1.DataSource
-	40, // 50: xdts.io.mysql.proto.runtime.v1alpha1.PairConfig.script:type_name -> xdts.io.mysql.proto.core.v1alpha1.Script
-	33, // 51: xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfig.pipeline:type_name -> xdts.io.mysql.proto.core.v1alpha1.Pipeline
-	32, // 52: xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfig.channel:type_name -> xdts.io.mysql.proto.core.v1alpha1.Channel
-	9,  // 53: xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfig.pairs:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.PairConfig
-	10, // 54: xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfigRevision.config:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfig
-	10, // 55: xdts.io.mysql.proto.runtime.v1alpha1.RuntimeConfig.pipelines:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfig
-	29, // 56: xdts.io.mysql.proto.runtime.v1alpha1.RuntimeConfig.sources:type_name -> xdts.io.mysql.proto.core.v1alpha1.DataSource
-	11, // 57: xdts.io.mysql.proto.runtime.v1alpha1.RuntimeConfig.history:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfigRevision
-	30, // 58: xdts.io.mysql.proto.runtime.v1alpha1.Ack.position:type_name -> xdts.io.mysql.proto.core.v1alpha1.Position
-	16, // 59: xdts.io.mysql.proto.runtime.v1alpha1.Ack.metadata:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.MetadataResult
-	7,  // 60: xdts.io.mysql.proto.runtime.v1alpha1.Ack.full_sync:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.FullSyncProgress
-	6,  // 61: xdts.io.mysql.proto.runtime.v1alpha1.Ack.verify:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.VerifyResult
-	46, // 62: xdts.io.mysql.proto.runtime.v1alpha1.Hello.system:type_name -> xdts.io.mysql.proto.core.v1alpha1.SystemInfo
-	30, // 63: xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl.position:type_name -> xdts.io.mysql.proto.core.v1alpha1.Position
-	22, // 64: xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl.file_inventory:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl.FileInventoryEntry
-	23, // 65: xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl.file_changes:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl.FileChangesEntry
-	15, // 66: xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl.committed:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl
-	17, // 67: xdts.io.mysql.proto.runtime.v1alpha1.MetadataResult.tables:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.TableMetadata
-	18, // 68: xdts.io.mysql.proto.runtime.v1alpha1.MetadataResult.columns:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.ColumnMetadata
-	69, // [69:69] is the sub-list for method output_type
-	69, // [69:69] is the sub-list for method input_type
-	69, // [69:69] is the sub-list for extension type_name
-	69, // [69:69] is the sub-list for extension extendee
-	0,  // [0:69] is the sub-list for field type_name
+	31, // 28: xdts.io.mysql.proto.runtime.v1alpha1.FullSyncProgress.replay_read:type_name -> xdts.io.mysql.proto.core.v1alpha1.Position
+	31, // 29: xdts.io.mysql.proto.runtime.v1alpha1.FullSyncProgress.replay_applied:type_name -> xdts.io.mysql.proto.core.v1alpha1.Position
+	32, // 30: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.nodes:type_name -> xdts.io.mysql.proto.core.v1alpha1.Node
+	30, // 31: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.sources:type_name -> xdts.io.mysql.proto.core.v1alpha1.DataSource
+	33, // 32: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.channels:type_name -> xdts.io.mysql.proto.core.v1alpha1.Channel
+	34, // 33: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.pipelines:type_name -> xdts.io.mysql.proto.core.v1alpha1.Pipeline
+	35, // 34: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.mappings:type_name -> xdts.io.mysql.proto.core.v1alpha1.Mapping
+	36, // 35: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.alarm_rules:type_name -> xdts.io.mysql.proto.core.v1alpha1.AlarmRule
+	37, // 36: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.users:type_name -> xdts.io.mysql.proto.core.v1alpha1.User
+	26, // 37: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.statuses:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.NodeStatus
+	27, // 38: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.metrics:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.Metric
+	28, // 39: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.logs:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.LogRecord
+	38, // 40: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.alarms:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.AlarmEvent
+	1,  // 41: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.commands:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.Command
+	39, // 42: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.audit:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.AuditRecord
+	40, // 43: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.notification_receivers:type_name -> xdts.io.mysql.proto.core.v1alpha1.NotificationReceiver
+	41, // 44: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.scripts:type_name -> xdts.io.mysql.proto.core.v1alpha1.Script
+	42, // 45: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.consistency_checks:type_name -> xdts.io.mysql.proto.core.v1alpha1.ConsistencyCheck
+	43, // 46: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.consistency_states:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.ConsistencyState
+	44, // 47: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.consistency_results:type_name -> xdts.io.mysql.proto.telemetry.v1alpha1.ConsistencyResult
+	45, // 48: xdts.io.mysql.proto.runtime.v1alpha1.Snapshot.roles:type_name -> xdts.io.mysql.proto.core.v1alpha1.AccessRole
+	46, // 49: xdts.io.mysql.proto.runtime.v1alpha1.PairConfig.pair:type_name -> xdts.io.mysql.proto.core.v1alpha1.DataMediaPair
+	30, // 50: xdts.io.mysql.proto.runtime.v1alpha1.PairConfig.source:type_name -> xdts.io.mysql.proto.core.v1alpha1.DataSource
+	30, // 51: xdts.io.mysql.proto.runtime.v1alpha1.PairConfig.target:type_name -> xdts.io.mysql.proto.core.v1alpha1.DataSource
+	41, // 52: xdts.io.mysql.proto.runtime.v1alpha1.PairConfig.script:type_name -> xdts.io.mysql.proto.core.v1alpha1.Script
+	34, // 53: xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfig.pipeline:type_name -> xdts.io.mysql.proto.core.v1alpha1.Pipeline
+	33, // 54: xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfig.channel:type_name -> xdts.io.mysql.proto.core.v1alpha1.Channel
+	9,  // 55: xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfig.pairs:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.PairConfig
+	10, // 56: xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfigRevision.config:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfig
+	10, // 57: xdts.io.mysql.proto.runtime.v1alpha1.RuntimeConfig.pipelines:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfig
+	30, // 58: xdts.io.mysql.proto.runtime.v1alpha1.RuntimeConfig.sources:type_name -> xdts.io.mysql.proto.core.v1alpha1.DataSource
+	11, // 59: xdts.io.mysql.proto.runtime.v1alpha1.RuntimeConfig.history:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfigRevision
+	31, // 60: xdts.io.mysql.proto.runtime.v1alpha1.Ack.position:type_name -> xdts.io.mysql.proto.core.v1alpha1.Position
+	17, // 61: xdts.io.mysql.proto.runtime.v1alpha1.Ack.metadata:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.MetadataResult
+	7,  // 62: xdts.io.mysql.proto.runtime.v1alpha1.Ack.full_sync:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.FullSyncProgress
+	6,  // 63: xdts.io.mysql.proto.runtime.v1alpha1.Ack.verify:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.VerifyResult
+	14, // 64: xdts.io.mysql.proto.runtime.v1alpha1.Ack.pipeline_configuration:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.PipelineConfigurationObservation
+	47, // 65: xdts.io.mysql.proto.runtime.v1alpha1.Hello.system:type_name -> xdts.io.mysql.proto.core.v1alpha1.SystemInfo
+	31, // 66: xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl.position:type_name -> xdts.io.mysql.proto.core.v1alpha1.Position
+	23, // 67: xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl.file_inventory:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl.FileInventoryEntry
+	24, // 68: xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl.file_changes:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl.FileChangesEntry
+	16, // 69: xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl.committed:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.PipelineControl
+	18, // 70: xdts.io.mysql.proto.runtime.v1alpha1.MetadataResult.tables:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.TableMetadata
+	19, // 71: xdts.io.mysql.proto.runtime.v1alpha1.MetadataResult.columns:type_name -> xdts.io.mysql.proto.runtime.v1alpha1.ColumnMetadata
+	72, // [72:72] is the sub-list for method output_type
+	72, // [72:72] is the sub-list for method input_type
+	72, // [72:72] is the sub-list for extension type_name
+	72, // [72:72] is the sub-list for extension extendee
+	0,  // [0:72] is the sub-list for field type_name
 }
 
 func init() { file_proto_runtime_v1alpha1_generated_proto_init() }
@@ -2791,7 +2960,7 @@ func file_proto_runtime_v1alpha1_generated_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_runtime_v1alpha1_generated_proto_rawDesc), len(file_proto_runtime_v1alpha1_generated_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   24,
+			NumMessages:   25,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
