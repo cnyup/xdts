@@ -32,6 +32,7 @@ import (
 // copy; it never reads manager or node mutable state.
 type Engine struct {
 	limits                  *limits
+	transactionWriteBurst   bool
 	applyDelay              int64
 	hasApply, keylessWarned bool
 	loopFiltered            uint64
@@ -553,9 +554,13 @@ func (e *Engine) loadTarget(ctx context.Context, source *corev1alpha1.DataSource
 	if err != nil {
 		return err
 	}
-	// Pay the previous transaction's outstanding delay before taking a
-	// connection or locks. Each actual write still enforces the strict QPS cap.
-	if e.limits != nil && e.config.Pipeline.Parameters.MaxWriteQps > 0 {
+	// Reserve burst capacity before taking a connection or locks. Strict mode
+	// pays only the previous transaction's outstanding delay up front.
+	ctx, err = e.reserveTransactionWrites(ctx, e.config.Pipeline.Parameters.MaxWriteQps, len(events))
+	if err != nil {
+		return err
+	}
+	if !e.transactionWriteBurst && e.limits != nil && e.config.Pipeline.Parameters.MaxWriteQps > 0 {
 		if delay := time.Until(e.limits.writes.next); delay > 0 && !waitFor(ctx, delay) {
 			return ctx.Err()
 		}
