@@ -11,6 +11,7 @@ import (
 	appconfig "xdts.io/mysql/cmd/xdts/app/config"
 	"xdts.io/mysql/cmd/xdts/app/options"
 	"xdts.io/mysql/internal/credential"
+	"xdts.io/mysql/internal/engine/database"
 	"xdts.io/mysql/internal/node"
 	"xdts.io/mysql/internal/store"
 	"xdts.io/mysql/internal/transport"
@@ -47,6 +48,10 @@ func (s *nodeService) Run(ctx context.Context, completed appconfig.CompletedConf
 	if err != nil {
 		return err
 	}
+	sqlLimit, err := database.SQLConnectionLimit()
+	if err != nil {
+		return err
+	}
 	peer := cfg.TransportConfig()
 	bootstrap := func(ctx context.Context) error {
 		enrolled, err := peer.Bootstrap(ctx)
@@ -70,6 +75,9 @@ func (s *nodeService) Run(ctx context.Context, completed appconfig.CompletedConf
 		return err
 	}
 	defer runtime.Finish(&result)
+	if sqlLimit > 0 {
+		slog.Info("node datasource SQL budget enabled", "max_open", sqlLimit)
+	}
 	stopWatch, err := cfg.WatchLevel(runtime.output.setLevel)
 	if err != nil {
 		return err
