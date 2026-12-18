@@ -56,22 +56,31 @@ export interface Snapshot { roles: AccessRole[]; consistency_checks: Consistency
 
 export const emptySnapshot: Snapshot = { roles: [], consistency_checks: [], consistency_states: [], consistency_results: [], revision: 0, nodes: [], sources: [], channels: [], pipelines: [], mappings: [], users: [], scripts: [], alarm_rules: [], notification_receivers: [], alarms: [], statuses: [], metrics: [], logs: [], commands: [], audit: [] }
 
-export function normalizeSnapshot(value: Snapshot): Snapshot {
-  const result = { ...emptySnapshot, ...value }
-  for (const key of Object.keys(emptySnapshot) as (keyof Snapshot)[]) {
-    if (value[key] == null) Object.assign(result, { [key]: emptySnapshot[key] })
+export function normalizeSnapshot(value: Partial<Snapshot>, base = emptySnapshot): Snapshot {
+  const result = { ...base, ...value }
+  function sort<K extends Exclude<keyof Snapshot, 'revision'>>(key: K, order: (rows: Snapshot[K]) => Snapshot[K]) {
+    if (Object.hasOwn(value, key)) result[key] = value[key] == null ? emptySnapshot[key] : order(value[key])
   }
-  return {
-    ...result,
-    consistency_checks: byID(result.consistency_checks),
-    consistency_results: result.consistency_results.toSorted((a, b) => compareTime(b.finished_at, a.finished_at)),
-    roles: byID(result.roles), scripts: byID(result.scripts),
-    nodes: byID(result.nodes), sources: byID(result.sources), channels: byID(result.channels),
-    pipelines: byID(result.pipelines), mappings: byID(result.mappings), users: byID(result.users),
-    alarm_rules: byID(result.alarm_rules), notification_receivers: byID(result.notification_receivers), alarms: byTime(result.alarms),
-    statuses: result.statuses.toSorted(compareStatus), metrics: result.metrics.toSorted(compareMetric),
-    logs: byTime(result.logs), commands: byTime(result.commands), audit: byTime(result.audit),
-  }
+  sort('consistency_checks', byID)
+  sort('consistency_results', rows => rows.toSorted((a, b) => compareTime(b.finished_at, a.finished_at)))
+  sort('roles', byID)
+  sort('scripts', byID)
+  sort('nodes', byID)
+  sort('sources', byID)
+  sort('channels', byID)
+  sort('pipelines', byID)
+  sort('mappings', byID)
+  sort('users', byID)
+  sort('alarm_rules', byID)
+  sort('notification_receivers', byID)
+  sort('alarms', byTime)
+  sort('statuses', rows => rows.toSorted(compareStatus))
+  sort('metrics', rows => rows.toSorted(compareMetric))
+  sort('logs', byTime)
+  sort('commands', byTime)
+  sort('audit', byTime)
+  result.consistency_states ??= emptySnapshot.consistency_states
+  return result
 }
 
 export function entityList(snapshot: Snapshot, resource: Resource): Entity[] {

@@ -109,8 +109,7 @@ export const useConsole = create<ConsoleState>((set, get) => {
       if (!user) return
       const revision = patch.revision ?? (initial ? 0 : snapshot.revision)
       if (!/^\d+$/.test(String(revision)) || BigInt(revision) < BigInt(snapshot.revision)) return
-      const merged = { ...(initial ? emptySnapshot : snapshot), ...patch, revision }
-      set({ snapshot: normalizeSnapshot(merged), updatedAt: new Date().toISOString() })
+      set({ snapshot: normalizeSnapshot({ ...patch, revision }, initial ? emptySnapshot : snapshot), updatedAt: new Date().toISOString() })
     },
     async initialise() {
       const signal = changeSession()
@@ -149,12 +148,18 @@ export const useConsole = create<ConsoleState>((set, get) => {
         return
       }
       const { signal } = session
+      const startedWith = get().snapshot
       set({ loading: true })
       try {
         const snapshot = await loadSnapshot(signal)
         if (signal.aborted) return
-        if (BigInt(snapshot.revision) < BigInt(get().snapshot.revision)) return
-        set({ snapshot: normalizeSnapshot(snapshot), updatedAt: new Date().toISOString(), refreshVersion: get().refreshVersion + Number(explicit) })
+        const current = get().snapshot
+        if (BigInt(snapshot.revision) < BigInt(current.revision)) return
+        // A configuration revision does not order telemetry. Prefer an SSE update
+        // received during this request, but still honour manual refresh listeners.
+        const overlapping = current !== startedWith && BigInt(snapshot.revision) === BigInt(current.revision)
+        set({ ...(overlapping ? {} : { snapshot: normalizeSnapshot(snapshot), updatedAt: new Date().toISOString() }),
+          refreshVersion: get().refreshVersion + Number(explicit) })
         if (refreshFailure && get().error === refreshFailure) set({ error: '' })
         refreshFailure = ''
       } catch (error) {
