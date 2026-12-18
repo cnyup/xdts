@@ -258,7 +258,7 @@ func classifyVerifyRows(source, target []*runtimev1alpha1.VerifyRow, limit int) 
 	slices.Sort(ordered)
 	var result verifyClassification
 	name := func(into *[]*runtimev1alpha1.KeyTuple, row *runtimev1alpha1.VerifyRow) {
-		if len(*into) < limit {
+		if len(row.Key) != 0 && len(*into) < limit {
 			*into = append(*into, &runtimev1alpha1.KeyTuple{Values: slices.Clone(row.Key)})
 		}
 	}

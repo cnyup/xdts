@@ -36,6 +36,7 @@ type Engine struct {
 	hasApply, keylessWarned bool
 	loopFiltered            uint64
 	config                  *runtimev1alpha1.PipelineConfig
+	pairs                   map[string]*runtimev1alpha1.PairConfig
 	databases               *database.Pool
 	luaProcessors           map[string]*script.Processor
 	mappings                map[string]*mapping.Pair
@@ -245,12 +246,18 @@ func (e *Engine) Process(ctx context.Context, batch *datav1alpha1.DataBatch) (*t
 }
 
 func (e *Engine) findPair(id string) (*runtimev1alpha1.PairConfig, bool) {
-	for _, p := range e.config.Pairs {
-		if p.Pair.Id == id {
-			return p, true
+	// The worker owns a fixed configuration, including both ordering weights.
+	if e.pairs == nil {
+		e.pairs = make(map[string]*runtimev1alpha1.PairConfig, len(e.config.Pairs))
+		for _, pair := range e.config.Pairs {
+			e.pairs[pair.Pair.Id] = pair
 		}
 	}
-	return &runtimev1alpha1.PairConfig{}, false
+	pair, ok := e.pairs[id]
+	if !ok {
+		return &runtimev1alpha1.PairConfig{}, false
+	}
+	return pair, true
 }
 
 func (e *Engine) extractRows(ctx context.Context, events []*datav1alpha1.RowEvent) ([]*datav1alpha1.RowEvent, error) {

@@ -11,6 +11,7 @@ all: web
 
 check:
 	go vet ./...
+	go test ./...
 	cd web && npm run check
 
 web:

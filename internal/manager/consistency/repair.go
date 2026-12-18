@@ -325,6 +325,10 @@ func planRepair(cycle *telemetryv1alpha1.ConsistencyCycle, check *corev1alpha1.C
 	case !cycle.Manual && problem.RepairAttempts >= MaxRepairAttempts:
 		problem.Reason = clip("not corrected: "+gaveUp(problem.RepairAttempts), MaxReasonBytes)
 		return
+	case problem.Partial || unit.Partial || said.Partial:
+		// Partial may mean a bucket itself was truncated. Absence is not evidence.
+		attempt("incomplete comparison; repeat the check with complete data before repair")
+		return
 	case !unit.Repairable:
 		attempt(notRepairable(unit.RepairReason))
 		return

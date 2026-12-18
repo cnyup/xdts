@@ -211,7 +211,7 @@ func rowText(value *valuev1alpha1.SQLValue, family string) string {
 	default:
 		text = valueText(value)
 	}
-	return truncateText(text, runtimev1alpha1.MaxVerifyKeyValue)
+	return text
 }
 
 // truncateText cuts text to at most limit bytes without cutting a character in two.

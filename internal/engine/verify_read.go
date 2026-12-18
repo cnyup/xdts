@@ -77,7 +77,13 @@ func (h *verifyHasher) image(values []*valuev1alpha1.SQLValue, withKey bool) ver
 			}
 		}
 		for _, index := range positions {
-			image.key = append(image.key, rowText(values[index], h.shape.families[index]))
+			text := rowText(values[index], h.shape.families[index])
+			// Key tuples double as repair arguments. Never advertise a prefix as an identity.
+			if keyed && len(text) > runtimev1alpha1.MaxVerifyKeyValue {
+				image.key = nil
+				return image
+			}
+			image.key = append(image.key, truncateText(text, runtimev1alpha1.MaxVerifyKeyValue))
 		}
 	}
 	return image
