@@ -224,9 +224,16 @@ func (m *Manager) handleTick(ctx context.Context, now time.Time) {
 }
 
 func (m *Manager) updateTickState(ctx context.Context, now time.Time) error {
-	before, err := m.copyStateForRollback()
-	if err != nil {
-		return err
+	// withBackgroundState already restores the mirror on transaction failure.
+	_, leased := m.store.(backgroundStateStore)
+	localRollback := !leased && !m.usesAtomicState()
+	var before statemodel.State
+	if localRollback {
+		var err error
+		before, err = m.copyStateForRollback()
+		if err != nil {
+			return err
+		}
 	}
 	changed := false
 	for key, value := range m.state.Sessions {
@@ -246,7 +253,9 @@ func (m *Manager) updateTickState(ctx context.Context, now time.Time) error {
 	}
 	if changed {
 		if err := m.store.Save("manager", m.state); err != nil {
-			m.state = before
+			if localRollback {
+				m.state = before
+			}
 			return err
 		}
 	}

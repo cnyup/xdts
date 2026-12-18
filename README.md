@@ -177,7 +177,7 @@ Channel、Pipeline、数据源和节点的名称分别在同类资源中唯一�
 
 **Channel 运行中订正。** Channel 处于 START 时，Select 节点在命令运行期间短暂接管该 Pipeline 的增量源，Channel 的状态不变：先停下增量读取，等已进入窗口的批次全部落库，再按主键订正，订正批次不碰增量 checkpoint，完成后增量源从没动过的 checkpoint 自动继续。对用户可见的只有一点：命令运行期间该 Pipeline 的增量延迟会增长，结束后自动追平；命令结果里会写上增量源被接管了多久，例如 `; the incremental source was held for 1.2s`。接管期间 Manager 不对该 Pipeline 的延迟、位点停滞、提交超时和处理超时告警做判定（既不触发也不恢复），节点离线告警照常。接管有上限：等增量读取停下最长 30 秒，等在途批次落库最长 60 秒，订正本身最长 5 分钟，超时则命令失败、增量源放回，所以目标不应答时增量不会被一直挡住；这段时间里该 Pipeline 的配置编辑和 Channel 的暂停、停止会被拒绝，命令结束后即可。订正的行是在 checkpoint 之后读到的，里面已经含有 checkpoint 到读取时刻之间的源库变更，增量恢复后会把这一段再重放一遍。命令结束前会记下源库当时的 `gtid_executed` 作为终点，重放到终点之前的 `update` 与全量同步一样被改写为整行 `insert`（主键变化则拆成删除旧键加插入新行），所以不会因目标缺行而停下。因此运行中订正要求源库 `gtid_mode=ON`、`binlog_row_image=FULL`，且 Pipeline 的 checkpoint 是 GTID 形式（GTID 源上新建的 Pipeline 默认如此；按文件和偏移启动的 Pipeline 没有 GTID，要先暂停 Channel）。不满足时命令立即失败并写明原因，增量源没有停过。
 
-主键按顺序一个一个用预编译语句读取，每攒满一批（按 `batch_size` 和批次的字节上限）就走与普通数据相同的 Extract、Transform、Load 路径，等目标提交后再读下一批；这些批次带命令标识，不碰增量 checkpoint。命令的结果写在命令记录里：`synced N keys: M rows written to the target`，源库已经没有这一行的主键会计数并列出前 10 个（`, K keys have no row in the source (…)`），目标里对应的行不会被删除；`delete-keys` 的结果是 `deleted N keys from the target`。审计记为带用户的 `SYNC_KEYS` / `DELETE_KEYS`。
+同步时按命令顺序分组查询主键，每组最多 128 个键，并受占位符、SQL 文本和投递批次边界限制，每攒满一批（按 `batch_size` 和批次的字节上限）就走与普通数据相同的 Extract、Transform、Load 路径，等目标提交后再读下一批；这些批次带命令标识，不碰增量 checkpoint。命令的结果写在命令记录里：`synced N keys: M rows written to the target`，源库已经没有这一行的主键会计数并列出前 10 个（`, K keys have no row in the source (…)`），目标里对应的行不会被删除；`delete-keys` 的结果是 `deleted N keys from the target`。审计记为带用户的 `SYNC_KEYS` / `DELETE_KEYS`。
 
 行不是在一致的快照里读的：并发修改的行可能读到修改之前或之后的值，之后由增量复制从没动过的 checkpoint 起补齐。命令不可续传，节点在命令运行中重启会把它记为失败，重新提交即可，重做是安全的：写入是 upsert，删除过的行不会再被删一次。`delete-keys` 之后增量会从已记录的位点继续（启动 Channel 时如此，运行中订正则是自动继续），位点之后源库对这些主键的变更仍会被应用，包括把刚删掉的行重新写回来；要把行彻底清掉，先让 Channel 追平再执行。
 
@@ -284,6 +284,8 @@ spec:
 只接受 `127.0.0.0/8` 或 `::1` 的 IP 字面量；`:6060`、`0.0.0.0`、`[::]`、其他网段地址以及 `localhost` 等主机名都会拒绝启动，避免 profile 被远端访问。端口无法绑定时 manager 同样拒绝启动。在 manager 所在主机上使用，例如 `go tool pprof http://127.0.0.1:6060/debug/pprof/profile?seconds=30`；需要远程采集时通过 SSH 端口转发等方式访问该回环地址。该监听不做身份认证，使用完毕后应移除配置并重启 manager。
 
 ## 一致性差异修复
+
+安全边界：超过 256 字节的主键分量仍参与摘要与差异计数，但不会把前缀当作修复键。`Partial` 结果无法区分缺桶和桶内截断，当前整表本轮不生成修复命令（包括手动修复）。升级时请同步升级相关节点，重新执行校验后再修复；旧节点已截断的键无法由 Manager 还原。
 
 Manager 可为已确认的 `DIFFERENT` 表自动修复，或由管理员、操作员手动触发；修复前重新扫描和分类，不直接使用旧样本写入。`auto_repair` 默认关闭，自动周期仅在校验启用且 Channel 为 START 时运行；调度优先级为 FULL、RECHECK、REPAIR。Select 和 Load 节点均须声明 `verify-repair` 能力。
 
@@ -403,7 +405,7 @@ CREATE TABLE xdts_meta.xdts_load_receipt (
 
 监控与运维提供指标分析、节点日志、同步位点与命令记录。指标累计独立持久化，历史默认永久保存，可用 `spec.manager.historyRetention` 限制日志与指标历史的保留期。日志历史、指标、命令与审计页按时间范围查询历史库，默认范围为最近 15 分钟，预设另有 30 分钟、1 小时、3 小时、1 天、7 天和自定义。实时日志使用 Manager 精简快照中的最近 5 条记录，暂停滚动只冻结本地显示。从管道进入日志时默认打开带管道筛选的历史查询。总览的写入趋势按本地时区展示，合并各管道同一个时间桶的写入行数。默认查询最近 30 分钟，每 30 秒刷新，失败时显示查询错误。
 
-时间范围、搜索和翻页走 Manager 的历史库：日志、指标、命令与审计在状态保存时镜像写入 Manager 自己的 MySQL（`xdts_history_*` 只追加表，不进业务库），由 `POST /api/<logs|metrics|commands|audit>/query` 按 `from/to/node_id/pipeline_id/level/status/search/limit/offset` 服务端分页查询（`limit` 默认 100、上限 1000，按时间倒序，VIEWER 可读，非 MySQL 存储返回 501）。查询在状态事务里只做鉴权与参数校验，读取本身在事务之外用独立的数据库连接执行，不持管理库的全局锁、也不占用 owner：每个 Manager 实例同时最多执行 4 个历史查询，另有 16 个排队，再多的立即返回 429；每个查询（含排队等待）最长 8 秒，超时返回 503，Manager 停止时在途查询被取消。控制台的预设时间范围（如“最近 15 分钟”）随每次后台刷新（5 秒）前移：停在第 1 页时表格跟着重新查询；翻到第 2 页及以后则保持不动，直到翻回第 1 页、改变筛选或时间范围、或点击刷新（点击刷新会回到第 1 页）。历史记录默认永久保存，不做过期清理。配置 `spec.manager.historyRetention`（如 `720h`，至少 `24h`）后，owner Manager 每 10 分钟在后台分批删除早于该期限的日志与指标历史，每次每类至多 5 万条、每条语句 1000 条，不占用状态事务；命令历史是迟到回执的归属记录，审计是追溯记录，二者不受影响，始终保留。查询的时间范围不受保留期限制，但早于保留期的记录已被删除。命令历史不含数据源配置。
+时间范围、搜索和翻页走 Manager 的历史库：日志、指标、命令与审计在状态保存时镜像写入 Manager 自己的 MySQL（`xdts_history_*` 只追加表，不进业务库），由 `POST /api/<logs|metrics|commands|audit>/query` 按 `from/to/node_id/pipeline_id/level/status/search/limit/offset` 服务端分页查询（`limit` 默认 100、上限 1000，按时间倒序，VIEWER 可读，非 MySQL 存储返回 501）。查询在状态事务里只做鉴权与参数校验，读取本身在事务之外用独立的数据库连接执行，不持管理库的全局锁、也不占用 owner：每个 Manager 实例同时最多执行 4 个历史查询，另有 16 个排队，再多的立即返回 429；每个查询（含排队等待）最长 8 秒，超时返回 503，Manager 停止时在途查询被取消。控制台的预设时间范围（如“最近 15 分钟”）随每次后台刷新（5 秒）前移：停在第 1 页时表格跟着重新查询；翻到第 2 页及以后则保持不动，直到翻回第 1 页、改变筛选或时间范围、或点击刷新（点击刷新会回到第 1 页）。历史记录默认永久保存，不做过期清理。配置 `spec.manager.historyRetention`（如 `720h`，至少 `24h`）后，owner Manager 通常每 10 分钟在后台分批删除（检测到积压时缩短间隔）早于该期限的日志与指标历史，每次每类至多 5 万条、每条语句 1000 条，不占用状态事务；命令历史是迟到回执的归属记录，审计是追溯记录，二者不受影响，始终保留。查询的时间范围不受保留期限制，但早于保留期的记录已被删除。命令历史不含数据源配置。
 
 指标页按所选时间范围查询历史样本：吞吐趋势由服务端按时间分桶汇总载入阶段（LOAD）的行数，每个节点与管道一条序列，桶宽随范围放大，使每条序列约 300 个点，起止时间须同时给出，否则没有趋势；样本表分页展示各阶段的单批次数据。后台累计独立存入 `xdts_metric_total`，不随闲置零值、历史保留量或 Manager 重启归零。Node 在 SQLite 中维护每阶段的单调序列与累计快照，随原有批次增量一起通过 Protobuf 上报；重复或乱序上报不会重复增加累计。失败行数表示失败批次中尝试处理的行数，再次投递后仍失败会再次计入，不表示去重后的坏行数或 SQL 的物理影响行数。启动及接收上报时均校验累计序列，不从历史采样补算累计。
 
@@ -466,7 +468,7 @@ EXCEPTION 的错误文本是 Node 自己的措辞，不是 MySQL 驱动的原文
 
 与 Otter 的差异：Otter 的自动恢复在告警次数达到阈值时重启整个 Channel，再超过一次则先停止 Channel 释放内存、再启动；这里只重启规则所属的这一条 Pipeline，不停止 Channel（停止要等各节点确认配置已停止，窗口装载不进去时会一直等，不适合自动执行），并设重启次数上限与恢复等待，避免反复重启。Otter 把关键字和时段拼在 `matchValue` 里用 `@` 分隔，这里拆成 `match` 与 `periods` 两个字段；`PIPELINETIMEOUT` 与 `POSITIONTIMEOUT` 在源库完全没有写入时同样会超时，需要时用 `periods` 避开低峰；Node 上报的时间戳来自 Node 自己的时钟，Node 与 Manager 必须校时，否则错误新鲜度和装载提交时间会偏移。
 
-通知接收人 `kind` 为 `Webhook`、`DingTalk`、`WeCom` 或 `Feishu`。Webhook 向 `url` 发送一个 `AlarmNotification` JSON 文档（头 `X-XDTS-Notification` 为通知 ID）；配置了 `secret` 时附带 `X-XDTS-Timestamp` 和 `X-XDTS-Signature: sha256=<十六进制 HMAC-SHA256(secret, 时间戳 + "." + 正文)>`，接收端据此验签并拒绝过旧的时间戳。三种群机器人发送文本消息，`url` 只接受平台官方的 HTTPS 地址，DingTalk 与 Feishu 的 `secret` 用于加签，WeCom 的密钥在地址里。名称只能是小写字母、数字和连字符，不超过 63 字节。`default` 为真的接收人接收没有指定接收人的规则。`url` 与 `secret` 只写不读：所有读取、快照和审计都只带 `configured`、`signed` 标记，更新时留空表示保留原值（名称与种类不变时），改名或换种类须重新给出。被规则引用的接收人不能删除或改名。凭据与数据源口令一样以明文保存在管理库，加密存储尚未实现（见代码审查报告 P1-28），请限制管理库的访问。
+通知接收人 `kind` 为 `Webhook`、`DingTalk`、`WeCom` 或 `Feishu`。Webhook 向 `url` 发送一个 `AlarmNotification` JSON 文档（头 `X-XDTS-Notification` 为通知 ID）；配置了 `secret` 时附带 `X-XDTS-Timestamp` 和 `X-XDTS-Signature: sha256=<十六进制 HMAC-SHA256(secret, 时间戳 + "." + 正文)>`，接收端据此验签并拒绝过旧的时间戳。三种群机器人发送文本消息，`url` 只接受平台官方的 HTTPS 地址，DingTalk 与 Feishu 的 `secret` 用于加签，WeCom 的密钥在地址里。名称只能是小写字母、数字和连字符，不超过 63 字节。`default` 为真的接收人接收没有指定接收人的规则。`url` 与 `secret` 只写不读：所有读取、快照和审计都只带 `configured`、`signed` 标记，更新时留空表示保留原值（名称与种类不变时），改名或换种类须重新给出。被规则引用的接收人不能删除或改名。接收人地址、密钥和数据源口令在 Manager 存储层加密后写入管理库。仍需限制管理库访问，备份时单独保护凭据密钥。
 
 事件和待发通知在同一个状态事务里提交，待发通知存入 `xdts_notification`，不进业务库。通知保存发送当时的接收人副本，之后修改或删除接收人不影响在途通知。投递由 2 个工作协程完成：发送前先向状态所有者领取 30 秒的认领（令牌加有效期，其他 Manager 不会重复发送），单次发送最长 9 秒，响应最多读 64 KiB，不跟随重定向，不向链路本地、多播和未指定地址发起连接（Webhook 可以指向内网地址，所以接收人只有管理员能写；环境配置了 HTTP 代理时，出站请求经代理发出，上述地址限制由代理一侧负责）。失败后按 5 秒起倍增到 5 分钟的间隔重试，最多重试 5 次：超时、网络错误、429、5xx 与平台限流码可重试并尊重 `Retry-After`（最长 90 秒），其他 4xx 与平台拒绝不再重试。待发队列上限 1000 条，超出时丢弃最旧的；超过 24 小时的通知丢弃，事件仍保留。通知文本和日志都不含接收人的地址与密钥。
 

@@ -553,6 +553,13 @@ func (e *Engine) loadTarget(ctx context.Context, source *corev1alpha1.DataSource
 	if err != nil {
 		return err
 	}
+	// Pay the previous transaction's outstanding delay before taking a
+	// connection or locks. Each actual write still enforces the strict QPS cap.
+	if e.limits != nil && e.config.Pipeline.Parameters.MaxWriteQps > 0 {
+		if delay := time.Until(e.limits.writes.next); delay > 0 && !waitFor(ctx, delay) {
+			return ctx.Err()
+		}
+	}
 	keyless := slices.ContainsFunc(events, func(r *datav1alpha1.RowEvent) bool { return len(r.Keys) == 0 })
 	if e.config.LoopProtected {
 		return e.loadTracked(ctx, source, receiptID, events, atomicReceipt)
@@ -651,8 +658,30 @@ func (e *Engine) loadTarget(ctx context.Context, source *corev1alpha1.DataSource
 	absorbed := 0
 	inserted := 0
 	targetLoaded := make([]*datav1alpha1.RowEvent, 0, len(events))
-	// A group reuses prepared statements while every group remains inside
-	// the same target transaction and receipt. The next batch cannot pass it.
+	// database/sql closes transaction statements on commit and rollback.
+	// Bound server handles even when every row has a different shape.
+	statements := make(map[string]*sql.Stmt)
+	run := func(query string, args []any) (sql.Result, error) {
+		statement := statements[query]
+		if statement == nil {
+			if len(statements) >= 64 {
+				if err := e.beforeWrite(ctx); err != nil {
+					return nil, err
+				}
+				return tx.ExecContext(ctx, query, args...)
+			}
+			prepared, err := tx.PrepareContext(ctx, query)
+			if err != nil {
+				return nil, err
+			}
+			statement = prepared
+			statements[query] = statement
+		}
+		if err := e.beforeWrite(ctx); err != nil {
+			return nil, err
+		}
+		return statement.ExecContext(ctx, args...)
+	}
 	for begin, end := 0, 0; begin < len(events); begin = end {
 		end = groupEnd(events, begin, groupSize)
 		chunk := events[begin:end]
@@ -675,31 +704,9 @@ func (e *Engine) loadTarget(ctx context.Context, source *corev1alpha1.DataSource
 				continue
 			}
 		}
-		statements := make(map[string]*sql.Stmt)
-		closeStatements := func() {
-			for _, statement := range statements {
-				_ = statement.Close()
-			}
-		}
-		run := func(query string, args []any) (sql.Result, error) {
-			statement := statements[query]
-			if statement == nil {
-				prepared, prepareErr := tx.PrepareContext(ctx, query)
-				if prepareErr != nil {
-					return nil, prepareErr
-				}
-				statement = prepared
-				statements[query] = statement
-			}
-			if err := e.beforeWrite(ctx); err != nil {
-				return nil, err
-			}
-			return statement.ExecContext(ctx, args...)
-		}
 		for offset, event := range chunk {
 			query, args, buildErr := buildRowDML(event, policy, e.config.Channel.SyncMode)
 			if buildErr != nil {
-				closeStatements()
 				_ = tx.Rollback()
 				return buildErr
 			}
@@ -709,7 +716,6 @@ func (e *Engine) loadTarget(ctx context.Context, source *corev1alpha1.DataSource
 			}
 			if skipRows {
 				if _, err = tx.ExecContext(ctx, "SAVEPOINT xdts_row"); err != nil {
-					closeStatements()
 					_ = tx.Rollback()
 					return newDatabaseOperationError("target row savepoint failed", err)
 				}
@@ -721,7 +727,6 @@ func (e *Engine) loadTarget(ctx context.Context, source *corev1alpha1.DataSource
 					return scanConflict(n, tx.QueryRowContext(ctx, query, args...).Scan)
 				}, func(q string, args []any) error { _, err := run(q, args); return err })
 				if resolveErr != nil {
-					closeStatements()
 					_ = tx.Rollback()
 					return conflictFailure(resolveErr)
 				}
@@ -738,7 +743,6 @@ func (e *Engine) loadTarget(ctx context.Context, source *corev1alpha1.DataSource
 				if count, countErr := result.RowsAffected(); countErr == nil && count == 0 {
 					insert, insertArgs, ok, insertErr := movedRowInsert(ctx, tx, event, skipNoRow, policy, e.config.Channel.SyncMode)
 					if insertErr != nil {
-						closeStatements()
 						_ = tx.Rollback()
 						return insertErr
 					}
@@ -752,12 +756,10 @@ func (e *Engine) loadTarget(ctx context.Context, source *corev1alpha1.DataSource
 			if err != nil {
 				code, allowed := skippableRowErrorCode(err)
 				if !skipRows || !allowed || ctx.Err() != nil {
-					closeStatements()
 					_ = tx.Rollback()
 					return newTableOperationError("target row write failed", err, source.Id, event.Schema, event.Table)
 				}
 				if _, err = tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT xdts_row"); err != nil {
-					closeStatements()
 					_ = tx.Rollback()
 					return newDatabaseOperationError("target row savepoint rollback failed", err)
 				}
@@ -791,14 +793,12 @@ func (e *Engine) loadTarget(ctx context.Context, source *corev1alpha1.DataSource
 					continue
 				}
 				if countErr != nil || count == 0 {
-					closeStatements()
 					_ = tx.Rollback()
 					return errors.New("target update matched no row")
 				}
 			}
 			targetLoaded = append(targetLoaded, event)
 		}
-		closeStatements()
 	}
 
 	if moves != nil {
@@ -1168,8 +1168,12 @@ func buildRowDML(event *datav1alpha1.RowEvent, policy, syncMode string) (string,
 // rows allow, and a group the server refuses is refused again on every attempt. A group
 // has at least one event, so that a batch always advances.
 func groupEnd(events []*datav1alpha1.RowEvent, begin, size int) int {
+	first := events[begin]
 	end, placeholders := begin, 0
 	for end < len(events) && end-begin < size {
+		if end > begin && !sameInsertRun(first, events[end]) {
+			break
+		}
 		width := len(events[end].After)
 		if end > begin && placeholders+width > maxStatementPlaceholders {
 			break

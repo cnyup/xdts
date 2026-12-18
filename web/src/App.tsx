@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
 import { useLocation } from 'react-router-dom'
+import { useShallow } from 'zustand/react/shallow'
 import {
   Bell,
   ChevronDown,
@@ -55,7 +56,7 @@ function Loading() {
 }
 
 export function App() {
-  const { user, ready, initialise, route } = useConsole()
+  const { user, ready, initialise, route } = useConsole(useShallow(({ user, ready, initialise, route }) => ({ user, ready, initialise, route })))
   const location = useLocation()
   useEffect(() => {
     void initialise()
@@ -76,7 +77,8 @@ export function App() {
 
 function Workspace({ user }: { user: User }) {
   const { page, filter, snapshot, updatedAt, loading, error, notice, navigate, refresh, receive, logout, dismiss } =
-    useConsole()
+    useConsole(useShallow(({ page, filter, snapshot, updatedAt, loading, error, notice, navigate, refresh, receive, logout, dismiss }) =>
+      ({ page, filter, snapshot, updatedAt, loading, error, notice, navigate, refresh, receive, logout, dismiss })))
   const [menuOpen, setMenuOpen] = useState(false)
   const [compact, setCompact] = useState(() => {
     try {
