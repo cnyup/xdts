@@ -44,12 +44,13 @@ test('embedded console: login, live workspace, reload, logout', { timeout: 60000
   page.on('response', response => {
     if (response.status() >= 400 && response.status() !== 401) errors.push(`${response.status()} ${new globalThis.URL(response.url()).pathname}`)
   })
-  for (let i = 0; i < 100; i++) {
+  // Static files are served before the Manager owns its state and accepts login.
+  const ready = () => globalThis.fetch(`${url}/readyz`).then(r => r.ok, () => false)
+  for (let i = 0; i < 200 && !(await ready()); i++) {
     assert.equal(child.exitCode, null, 'manager stopped')
-    if (await globalThis.fetch(url).then(r => r.ok, () => false)) break
     await delay(100)
   }
-  assert.equal(child.exitCode, null)
+  assert.ok(await ready(), 'manager not ready for API requests')
   await page.goto(url, { waitUntil: 'domcontentloaded' })
   const login = page.getByRole('heading', { name: '登录控制台' })
   await login.waitFor()
