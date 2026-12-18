@@ -291,6 +291,7 @@ export function ResourcePage({ resource }: { resource: Resource }) {
         ['delete-keys', text.deleteKeys],
         ['reset-position', text.resetPosition],
         ['delete-position', text.deletePosition],
+        ['restart', text.restart],
       ] as const
       const permittedCommands = commands.filter(([action]) => canWrite(user, commandFeature(action), snapshot.roles))
       const more =
@@ -457,10 +458,12 @@ export function ResourcePage({ resource }: { resource: Resource }) {
                               ? '手动指定恢复时的增量起点'
                               : action === 'delete-position'
                                 ? '下次启动时从源库最新位点开始'
-                                : undefined
+                                : action === 'restart'
+                                  ? text.restart
+                                  : undefined
                         }
                         danger={
-                          action.startsWith('delete') || action.startsWith('reset') || action.startsWith('cancel')
+                          action === 'restart' || action.startsWith('delete') || action.startsWith('reset') || action.startsWith('cancel')
                         }
                         onClick={() => {
                           if (selector) setCommandContext({ node: selector, action, pipeline: entity.id })
