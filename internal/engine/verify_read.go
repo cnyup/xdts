@@ -44,14 +44,21 @@ type verifyHasher struct {
 
 // image makes the image of a row, which is given as the values of the compared columns in the order of the shape.
 func (h *verifyHasher) image(values []*valuev1alpha1.SQLValue, withKey bool) verifyImage {
-	for index, family := range h.shape.families {
-		if family != runtimev1alpha1.VerifyFamilyBinary {
-			h.canon[index] = canonicalValue(family, values[index])
-		}
-	}
+	image, _ := h.selectedImage(values, withKey, nil)
+	return image
+}
+
+// Keyed rows can be rejected before encoding their payload. Keyless rows
+// use the full row hash as their key, so they must take the full path.
+func (h *verifyHasher) selectedImage(values []*valuev1alpha1.SQLValue, withKey bool, filter verifyFilter) (verifyImage, bool) {
+	clear(h.canon)
 	// Preserve the existing digest byte stream without intermediate hex strings.
 	appendColumn := func(index int) {
 		if h.shape.families[index] != runtimev1alpha1.VerifyFamilyBinary {
+			// Every canonical form has a nonempty type tag. Reuse key columns.
+			if h.canon[index] == "" {
+				h.canon[index] = canonicalValue(h.shape.families[index], values[index])
+			}
 			h.buffer = append(h.buffer, h.canon[index]...)
 			return
 		}
@@ -73,6 +80,13 @@ func (h *verifyHasher) image(values []*valuev1alpha1.SQLValue, withKey bool) ver
 	keyed := len(h.shape.keys) > 0
 	if keyed {
 		image.keyHash = hashPrefix(h.buffer)
+		image.bucket = int(image.keyHash % runtimev1alpha1.MaxVerifyBuckets)
+		if !filter.includes(image.bucket) {
+			if cap(h.buffer) > 1<<20 {
+				h.buffer = nil
+			}
+			return verifyImage{}, false
+		}
 	}
 	for index := range h.canon {
 		h.buffer = append(h.buffer, 0)
@@ -82,11 +96,12 @@ func (h *verifyHasher) image(values []*valuev1alpha1.SQLValue, withKey bool) ver
 	if cap(h.buffer) > 1<<20 {
 		h.buffer = nil
 	}
-	if keyed {
-		image.bucket = int(image.keyHash % runtimev1alpha1.MaxVerifyBuckets)
-	} else {
+	if !keyed {
 		image.keyHash = image.rowHash
 		image.bucket = int(image.rowHash % runtimev1alpha1.MaxVerifyBuckets)
+		if !filter.includes(image.bucket) {
+			return verifyImage{}, false
+		}
 	}
 	if withKey {
 		positions := h.shape.keys
@@ -100,12 +115,12 @@ func (h *verifyHasher) image(values []*valuev1alpha1.SQLValue, withKey bool) ver
 			// Key tuples double as repair arguments. Never advertise a prefix as an identity.
 			if keyed && len(text) > runtimev1alpha1.MaxVerifyKeyValue {
 				image.key = nil
-				return image
+				return image, true
 			}
 			image.key = append(image.key, truncateText(text, runtimev1alpha1.MaxVerifyKeyValue))
 		}
 	}
-	return image
+	return image, true
 }
 
 // verifyLimitError says that a table is larger than a check reads, as the number of rows, the size of a value or

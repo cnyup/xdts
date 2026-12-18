@@ -238,7 +238,7 @@ func (e *Engine) scanVerifyPlan(ctx context.Context, conn *sql.Conn, plan *verif
 	digest := &verifyDigest{}
 	for _, table := range tables {
 		remaining := maxRows - min(digest.rows, maxRows)
-		if err = e.digestSourceTable(ctx, conn, table, remaining, digest, nil); err != nil {
+		if err = e.digestSourceTable(ctx, conn, table, remaining, nil, func(image verifyImage) { digest.add(image.bucket, image.rowHash) }); err != nil {
 			if problem = verifyProblemOf(err); problem == nil {
 				return nil, err
 			}
@@ -426,11 +426,9 @@ func (table *verifySourceTable) verifyRepairProblem(identity string, keys []stri
 	return ""
 }
 
-// digestSourceTable reads the rows of a source table, up to limit, and adds each to the digest. A row is read,
-// has the script of the pair applied, and has its columns picked and named as the target has them, as the
-// pipeline does before it loads the row. A row that the script drops is not one the target should have. When
-// collect is given it is called with the image of each row.
-func (e *Engine) digestSourceTable(ctx context.Context, conn *sql.Conn, table *verifySourceTable, limit uint64, digest *verifyDigest, collect func(verifyImage)) error {
+// digestSourceTable applies the script and mapping before selecting buckets.
+// A nil filter requests the initial full digest without display keys.
+func (e *Engine) digestSourceTable(ctx context.Context, conn *sql.Conn, table *verifySourceTable, limit uint64, filter verifyFilter, collect func(verifyImage)) error {
 	hasher := newVerifyHasher(table.shape)
 	values := make([]*valuev1alpha1.SQLValue, len(table.shape.columns))
 	candidate := table.candidate
@@ -458,9 +456,7 @@ func (e *Engine) digestSourceTable(ctx context.Context, conn *sql.Conn, table *v
 		for index, column := range table.sourceColumns {
 			values[index] = after[column]
 		}
-		image := hasher.image(values, collect != nil)
-		digest.add(image.bucket, image.rowHash)
-		if collect != nil {
+		if image, ok := hasher.selectedImage(values, filter != nil, filter); ok {
 			collect(image)
 		}
 		return nil
@@ -545,18 +541,14 @@ func (table *verifySourceTable) sameShapeAsAsked(asked *runtimev1alpha1.VerifyUn
 // than the unit can keep.
 func (e *Engine) collectSourceLines(ctx context.Context, conn *sql.Conn, tables []*verifySourceTable, asked *runtimev1alpha1.VerifyUnit, budget *int) ([]*runtimev1alpha1.VerifyRow, []uint32, error) {
 	mask := int(asked.Buckets) - 1
-	wanted := make(map[int]bool, len(asked.Different))
-	for _, bucket := range asked.Different {
-		wanted[int(bucket)] = true
-	}
-	perBucket := make(map[int][]*runtimev1alpha1.VerifyRow, len(wanted))
+	wanted := detailBuckets(asked.Buckets, asked.Different)
+	perBucket := make(map[int][]*runtimev1alpha1.VerifyRow, len(asked.Different))
 	truncated := make(map[int]bool)
 	kept := 0
-	digest := &verifyDigest{}
 	for _, table := range tables {
-		err := e.digestSourceTable(ctx, conn, table, runtimev1alpha1.MaxVerifyRows, digest, func(image verifyImage) {
+		err := e.digestSourceTable(ctx, conn, table, runtimev1alpha1.MaxVerifyRows, wanted, func(image verifyImage) {
 			bucket := image.bucket & mask
-			if !wanted[bucket] || truncated[bucket] {
+			if truncated[bucket] {
 				return
 			}
 			if kept >= 4*runtimev1alpha1.MaxVerifyLines {
