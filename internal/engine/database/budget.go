@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -40,7 +41,9 @@ func SQLConnectionLimit() (int, error) {
 }
 
 type connectionBudget struct {
-	slots chan struct{}
+	slots                             chan struct{}
+	waiting                           atomic.Int64
+	waits, waitNs, timeouts, canceled atomic.Uint64
 }
 
 // The MySQL driver's dial context already includes the datasource timeout.
@@ -49,10 +52,8 @@ type connectionBudget struct {
 const budgetIdleTime = time.Second
 
 func (b *connectionBudget) dial(ctx context.Context, network, address string) (net.Conn, error) {
-	select {
-	case b.slots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	if err := b.acquire(ctx); err != nil {
+		return nil, err
 	}
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, network, address)

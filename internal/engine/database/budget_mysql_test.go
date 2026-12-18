@@ -64,6 +64,9 @@ func TestMySQLWorkerBudget(t *testing.T) {
 	if err := second.PingContext(short); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("second worker should wait for capacity, got %v", err)
 	}
+	if s := SQLBudgetStats(); s.Used != 1 || s.Limit != 1 || s.Waiting != 0 || s.Waits != 1 || s.Timeouts != 1 || s.WaitNanos == 0 || s.Canceled != 0 {
+		t.Fatalf("unexpected queue observation: %+v", s)
+	}
 	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
